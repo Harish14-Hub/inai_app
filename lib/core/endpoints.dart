@@ -146,9 +146,13 @@ class Endpoints {
   static const String adminTodoExportPdf =
       '/api/admin/todo-insights/export.pdf';
 
-  // Admin push notifications: GET history, POST send to an audience,
-  // POST test to the signed-in admin's own device.
+  // Admin push notifications: GET history, POST send to an audience
+  // (with scheduledAt ISO to schedule instead of sending now), POST
+  // cancel a scheduled notification, POST test to the signed-in
+  // admin's own device.
   static const String adminNotifications = '/api/admin/notifications';
+  static String adminNotificationCancel(Object? id) =>
+      '/api/admin/notifications/$id/cancel';
   static const String adminNotificationTest =
       '/api/admin/notifications/test';
   static const String adminNotificationDevices =

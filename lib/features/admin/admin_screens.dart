@@ -2267,10 +2267,13 @@ class _AdminTodoInsightsScreenState extends State<AdminTodoInsightsScreen> {
 // ─────────────────────────── Notifications ───────────────────────────
 
 /// Compose parity with web: saved templates (pick / save / update /
-/// delete), image attachment (base64, max 500 KB), deep-link page,
-/// audiences (all / owners / team / one business / selected
-/// businesses / logged-out devices), test-send to this device, and
-/// send history + registered devices (10 per page each).
+/// delete, with unsaved-changes tracking while editing), image
+/// attachment (base64, max 500 KB), deep-link page, audiences (all /
+/// owners / team / one business / selected businesses / logged-out
+/// devices), send now or schedule for a future Asia/Kolkata date and
+/// time (scheduled items can be cancelled from history), test-send
+/// to this device, and send history + registered devices (10 per
+/// page each).
 class AdminNotificationsScreen extends StatefulWidget {
   const AdminNotificationsScreen({super.key});
 
@@ -2290,6 +2293,14 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
 
   String _audience = 'all';
   String _page = '';
+
+  // Send timing. _scheduledAt is a naive date-time holding the
+  // Asia/Kolkata wall-clock time the admin picked; it is converted
+  // to UTC only for the scheduledAt value sent to the backend, so
+  // the chosen time means the same thing on any device time zone.
+  bool _scheduleMode = false;
+  DateTime? _scheduledAt;
+  final Set<int> _cancellingIds = <int>{};
   bool _loading = true;
   bool _sending = false;
   bool _testing = false;
@@ -2314,6 +2325,12 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
   List<Map<String, dynamic>> _templates = const [];
   bool _templatesLoading = true;
   int? _templateId;
+
+  /// Snapshot of the compose form as it was when the selected
+  /// template was applied (or last saved). Comparing the current
+  /// form against it drives the unsaved-changes indicator and lets
+  /// Cancel edit restore the original template values.
+  String? _templateSnapshot;
   String? _imageData;
   Uint8List? _imageBytes;
   String? _imageUrl;
@@ -2501,6 +2518,7 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
         if (_templateId != null &&
             !_templates.any((t) => _idOf(t) == _templateId)) {
           _templateId = null;
+          _templateSnapshot = null;
         }
       });
     } catch (_) {
@@ -2577,11 +2595,46 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       (template['name'] ?? template['title'])?.toString() ??
       'Template #${_idOf(template) ?? ''}';
 
+  /// Fingerprint of everything a template save would persist, used
+  /// for the unsaved-changes comparison.
+  String _composeSnapshot() {
+    return jsonEncode(<String, dynamic>{
+      'title': _title.text,
+      'body': _body.text,
+      'audience': _audience,
+      'page': _page,
+      'imageData': _imageData,
+      'imageUrl': _imageUrl,
+      'businessIds': _selectedIds(),
+      'manualBusinessIds': _manualBusinessIds.text.trim(),
+    });
+  }
+
+  bool get _editingTemplate => _templateId != null;
+
+  bool get _templateDirty =>
+      _editingTemplate &&
+      _templateSnapshot != null &&
+      _composeSnapshot() != _templateSnapshot;
+
   void _applyTemplate(int? id) {
+    if (id == null) {
+      // Detach from the template; the compose form stays as it is.
+      setState(() {
+        _templateId = null;
+        _templateSnapshot = null;
+      });
+      return;
+    }
     setState(() => _templateId = id);
-    if (id == null) return;
     final template = _selectedTemplate;
-    if (template == null) return;
+    if (template == null) {
+      setState(() {
+        _templateId = null;
+        _templateSnapshot = null;
+      });
+      return;
+    }
     setState(() {
       _title.text = template['title']?.toString() ?? '';
       _body.text =
@@ -2603,6 +2656,47 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
         template['imageData']?.toString(),
         template['imageUrl']?.toString(),
       );
+      _templateSnapshot = _composeSnapshot();
+    });
+  }
+
+  /// Cancel edit: discard unsaved changes by restoring the snapshot
+  /// taken when the template was applied, then leave editing mode.
+  /// The restored values stay in the compose form, so the
+  /// notification can still be sent or saved as a new template.
+  void _cancelTemplateEdit() {
+    final snapshot = _templateSnapshot;
+    setState(() {
+      if (snapshot != null) {
+        try {
+          final saved = asMap(jsonDecode(snapshot));
+          _title.text = saved['title']?.toString() ?? '';
+          _body.text = saved['body']?.toString() ?? '';
+          final audience = saved['audience']?.toString() ?? 'all';
+          _audience =
+              _audiences.any((a) => a.$1 == audience) ? audience : 'all';
+          final page = saved['page']?.toString() ?? '';
+          _page = _pages.any((p) => p.$1 == page) ? page : '';
+          _selectedBusinessIds
+            ..clear()
+            ..addAll(
+              (saved['businessIds'] as List? ?? const [])
+                  .map((e) => int.tryParse(e.toString()))
+                  .whereType<int>(),
+            );
+          _manualBusinessIds.text =
+              saved['manualBusinessIds']?.toString() ?? '';
+          _setImageFromValues(
+            saved['imageData']?.toString(),
+            saved['imageUrl']?.toString(),
+          );
+        } catch (_) {
+          // A snapshot this screen wrote should always decode; if it
+          // does not, leaving the form untouched is the safe fallback.
+        }
+      }
+      _templateId = null;
+      _templateSnapshot = null;
     });
   }
 
@@ -2710,13 +2804,25 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       }
       if (!mounted) return;
       final saved = asMap(data);
-      final savedId = _idOf(saved) ?? _idOf(asMap(saved['template']));
+      final savedId = _idOf(saved) ??
+          _idOf(asMap(saved['template'])) ??
+          _idOf(asMap(saved['data']));
       await _loadTemplates();
       if (!mounted) return;
-      setState(() => _templateId = savedId ?? _templateId);
+      setState(() {
+        // Updating keeps editing the same template; creating starts
+        // editing the new one. Without an id from the backend there
+        // is nothing to keep editing, so detach instead of pointing
+        // at a different template.
+        _templateId = savedId ?? (update ? _templateId : null);
+        _templateSnapshot =
+            _templateId == null ? null : _composeSnapshot();
+      });
       showSnack(
         context,
-        update ? 'Template updated.' : 'Template saved.',
+        update
+            ? 'Template "$name" updated.'
+            : 'Template "$name" saved.',
       );
     } on ApiException catch (e) {
       if (mounted) showSnack(context, e.message);
@@ -2759,7 +2865,10 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       await ApiClient.instance
           .delete(Endpoints.adminNotificationTemplate(_templateId));
       if (!mounted) return;
-      setState(() => _templateId = null);
+      setState(() {
+        _templateId = null;
+        _templateSnapshot = null;
+      });
       await _loadTemplates();
       if (mounted) showSnack(context, 'Template deleted.');
     } on ApiException catch (e) {
@@ -2910,6 +3019,7 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       return TextField(
         controller: _manualBusinessIds,
         keyboardType: TextInputType.number,
+        onChanged: (_) => setState(() {}),
         decoration: InputDecoration(
           labelText: _audience == 'business'
               ? 'Business ID'
@@ -3046,6 +3156,238 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     );
   }
 
+  // ── Scheduling ─────────────────────────────────────────────────
+
+  static const Duration _istOffset = Duration(hours: 5, minutes: 30);
+
+  /// Current Asia/Kolkata wall-clock time as a naive date-time.
+  DateTime get _istNowWall {
+    final now = DateTime.now().toUtc().add(_istOffset);
+    return DateTime(now.year, now.month, now.day, now.hour, now.minute);
+  }
+
+  DateTime get _defaultSchedule =>
+      _istNowWall.add(const Duration(hours: 1));
+
+  /// The picked Asia/Kolkata wall time as a UTC instant, which is
+  /// what the backend receives in scheduledAt.
+  DateTime? get _scheduledAtUtc {
+    final picked = _scheduledAt;
+    if (picked == null) return null;
+    return DateTime.utc(
+      picked.year,
+      picked.month,
+      picked.day,
+      picked.hour,
+      picked.minute,
+    ).subtract(_istOffset);
+  }
+
+  bool get _scheduleInFuture {
+    final utc = _scheduledAtUtc;
+    return utc != null && utc.isAfter(DateTime.now().toUtc());
+  }
+
+  String _formatIstWall(DateTime wall) =>
+      DateFormat('d MMM yyyy, h:mm a').format(wall);
+
+  /// Backend scheduledAt (ISO instant) shown in Asia/Kolkata time.
+  String _scheduledLabelFor(Map<String, dynamic> item) {
+    final parsed = DateTime.tryParse(item['scheduledAt']?.toString() ?? '');
+    if (parsed == null) return '';
+    final ist = parsed.toUtc().add(_istOffset);
+    return _formatIstWall(
+      DateTime(ist.year, ist.month, ist.day, ist.hour, ist.minute),
+    );
+  }
+
+  void _setScheduleMode(bool schedule) {
+    setState(() {
+      _scheduleMode = schedule;
+      if (schedule && !_scheduleInFuture) {
+        _scheduledAt = _defaultSchedule;
+      }
+    });
+  }
+
+  Future<void> _pickScheduleDate() async {
+    final today = _istNowWall;
+    final first = DateTime(today.year, today.month, today.day);
+    var initial = _scheduledAt ?? _defaultSchedule;
+    if (initial.isBefore(first)) initial = first;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: first,
+      lastDate: first.add(const Duration(days: 366)),
+    );
+    if (picked == null || !mounted) return;
+    final base = _scheduledAt ?? _defaultSchedule;
+    setState(() {
+      _scheduledAt = DateTime(
+        picked.year,
+        picked.month,
+        picked.day,
+        base.hour,
+        base.minute,
+      );
+    });
+  }
+
+  Future<void> _pickScheduleTime() async {
+    final base = _scheduledAt ?? _defaultSchedule;
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: base.hour, minute: base.minute),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _scheduledAt = DateTime(
+        base.year,
+        base.month,
+        base.day,
+        picked.hour,
+        picked.minute,
+      );
+    });
+  }
+
+  Widget _timingOption({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: selected ? AppColors.green : AppColors.line,
+              width: selected ? 1.6 : 1,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 18,
+                color: selected ? AppColors.green : AppColors.grey,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  label,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                    color: selected ? AppColors.black : AppColors.grey,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _whenSelector() {
+    final picked = _scheduledAt;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'When to send',
+          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            _timingOption(
+              label: 'Send now',
+              icon: Icons.send_rounded,
+              selected: !_scheduleMode,
+              onTap: () => _setScheduleMode(false),
+            ),
+            const SizedBox(width: 10),
+            _timingOption(
+              label: 'Schedule',
+              icon: Icons.schedule_rounded,
+              selected: _scheduleMode,
+              onTap: () => _setScheduleMode(true),
+            ),
+          ],
+        ),
+        if (_scheduleMode) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _pickScheduleDate,
+                  icon: const Icon(Icons.calendar_month_rounded, size: 18),
+                  label: Text(
+                    picked == null
+                        ? 'Pick date'
+                        : DateFormat('d MMM yyyy').format(picked),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.black,
+                    side: const BorderSide(color: AppColors.line),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _pickScheduleTime,
+                  icon: const Icon(Icons.access_time_rounded, size: 18),
+                  label: Text(
+                    picked == null
+                        ? 'Pick time'
+                        : DateFormat('h:mm a').format(picked),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.black,
+                    side: const BorderSide(color: AppColors.line),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (picked != null && _scheduleInFuture)
+            Text(
+              'Scheduled for ${_formatIstWall(picked)} (Asia/Kolkata)',
+              style: const TextStyle(
+                color: AppColors.green,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            )
+          else
+            const Text(
+              'Choose a future date and time (Asia/Kolkata).',
+              style: TextStyle(
+                color: AppColors.red,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
   // ── Send ───────────────────────────────────────────────────────
 
   bool _validate({required bool requireText, bool checkBusiness = true}) {
@@ -3085,15 +3427,34 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
 
   Future<void> _send() async {
     if (!_validate(requireText: true)) return;
+    final scheduling = _scheduleMode;
+    if (scheduling && !_scheduleInFuture) {
+      showSnack(
+        context,
+        'Choose a future date and time (Asia/Kolkata).',
+      );
+      return;
+    }
+    final scheduledLabel = scheduling && _scheduledAt != null
+        ? '${_formatIstWall(_scheduledAt!)} (Asia/Kolkata)'
+        : '';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Send notification?'),
+        title: Text(
+          scheduling ? 'Schedule notification?' : 'Send notification?',
+        ),
         content: Text(
-          '"${_title.text.trim()}" will be sent to '
-          '${_audienceLabel.toLowerCase()}'
-          '${_needsBusiness ? ' (${_selectedIds().length} selected)' : ''}'
-          '${_page.isNotEmpty ? ' and open ${_pageLabel(_page)} on tap' : ''}.',
+          scheduling
+              ? '"${_title.text.trim()}" will be scheduled for '
+                  '$scheduledLabel and sent to '
+                  '${_audienceLabel.toLowerCase()}'
+                  '${_needsBusiness ? ' (${_selectedIds().length} selected)' : ''}'
+                  '${_page.isNotEmpty ? ' and open ${_pageLabel(_page)} on tap' : ''}.'
+              : '"${_title.text.trim()}" will be sent to '
+                  '${_audienceLabel.toLowerCase()}'
+                  '${_needsBusiness ? ' (${_selectedIds().length} selected)' : ''}'
+                  '${_page.isNotEmpty ? ' and open ${_pageLabel(_page)} on tap' : ''}.',
         ),
         actions: [
           TextButton(
@@ -3102,9 +3463,9 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
           ),
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text(
-              'Send',
-              style: TextStyle(
+            child: Text(
+              scheduling ? 'Schedule' : 'Send',
+              style: const TextStyle(
                 color: AppColors.black,
                 fontWeight: FontWeight.w800,
               ),
@@ -3114,6 +3475,16 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       ),
     );
     if (confirmed != true || !mounted) return;
+    // Re-check after the dialog: a time that was future when the
+    // button was tapped may have passed while confirming.
+    if (scheduling && !_scheduleInFuture) {
+      showSnack(
+        context,
+        'That time has passed. Choose a future date and time '
+        '(Asia/Kolkata).',
+      );
+      return;
+    }
     setState(() => _sending = true);
     try {
       final ids = _selectedIds();
@@ -3126,15 +3497,25 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
           if (_audience == 'business' && ids.isNotEmpty)
             'businessId': ids.first,
           if (_audience == 'businesses') 'businessIds': ids,
+          if (scheduling && _scheduledAtUtc != null)
+            'scheduledAt': _scheduledAtUtc!.toIso8601String(),
           ..._composeExtras(),
         },
       );
       if (!mounted) return;
-      showSnack(context, _resultMessage('Notification sent.', data));
+      showSnack(
+        context,
+        scheduling
+            ? 'Notification scheduled for $scheduledLabel.'
+            : _resultMessage('Notification sent.', data),
+      );
       _title.clear();
       _body.clear();
       setState(() {
         _templateId = null;
+        _templateSnapshot = null;
+        _scheduleMode = false;
+        _scheduledAt = null;
         _imageData = null;
         _imageBytes = null;
         _imageUrl = null;
@@ -3145,7 +3526,12 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       if (mounted) showSnack(context, e.message);
     } catch (_) {
       if (mounted) {
-        showSnack(context, 'Could not send the notification.');
+        showSnack(
+          context,
+          scheduling
+              ? 'Could not schedule the notification.'
+              : 'Could not send the notification.',
+        );
       }
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -3205,6 +3591,70 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
 
   // ── History + devices ──────────────────────────────────────────
 
+  String _statusOf(Map<String, dynamic> item) =>
+      item['status']?.toString().trim().toUpperCase() ?? '';
+
+  bool _isScheduled(Map<String, dynamic> item) =>
+      _statusOf(item) == 'SCHEDULED';
+
+  bool _isCancelled(Map<String, dynamic> item) {
+    final status = _statusOf(item);
+    return status == 'CANCELLED' || status == 'CANCELED';
+  }
+
+  Future<void> _cancelScheduled(Map<String, dynamic> item) async {
+    final id = _idOf(item);
+    if (id == null || _cancellingIds.contains(id)) return;
+    final scheduledLabel = _scheduledLabelFor(item);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Cancel scheduled notification?'),
+        content: Text(
+          '"${item['title']?.toString() ?? 'Notification'}"'
+          '${scheduledLabel.isNotEmpty ? ' scheduled for $scheduledLabel (Asia/Kolkata)' : ''}'
+          ' will be cancelled and will not be sent.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Keep it'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text(
+              'Cancel notification',
+              style: TextStyle(
+                color: AppColors.red,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _cancellingIds.add(id));
+    try {
+      await ApiClient.instance.post(
+        Endpoints.adminNotificationCancel(id),
+        <String, dynamic>{},
+      );
+      if (!mounted) return;
+      showSnack(context, 'Scheduled notification cancelled.');
+      // Refresh the page being viewed so the row updates in place.
+      await _loadHistory();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showSnack(context, 'Could not cancel the notification.');
+      }
+    } finally {
+      if (mounted) setState(() => _cancellingIds.remove(id));
+    }
+  }
+
   String _historyAudience(Map<String, dynamic> item) {
     final audience = item['audience']?.toString() ?? '';
     for (final (value, label) in _audiences) {
@@ -3237,7 +3687,7 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
         _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
     final failed =
         _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
-    var status = item['status']?.toString().toUpperCase() ?? '';
+    var status = _statusOf(item);
     if (status.isEmpty) {
       status = failed > 0 && sent == 0
           ? 'FAILED'
@@ -3250,6 +3700,8 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
       'FAILED' || 'FAILURE' => ('Failed', AppColors.red),
       'PARTIAL' => ('Partial', AppColors.amber),
       'PENDING' || 'QUEUED' || 'SENDING' => ('Sending', AppColors.amber),
+      'SCHEDULED' => ('Scheduled', AppColors.amber),
+      'CANCELLED' || 'CANCELED' => ('Cancelled', AppColors.grey),
       _ => (status, AppColors.grey),
     };
     return Container(
@@ -3326,6 +3778,11 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     final body = (item['body'] ?? item['message'])?.toString() ?? '';
     final page = item['page']?.toString() ?? '';
     final thumb = _historyThumb(item);
+    final scheduled = _isScheduled(item);
+    final cancelled = _isCancelled(item);
+    final scheduledLabel = _scheduledLabelFor(item);
+    final itemId = _idOf(item);
+    final cancelling = itemId != null && _cancellingIds.contains(itemId);
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: PremiumCard(
@@ -3366,16 +3823,44 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                     <String>[
                       _historyAudience(item),
                       if (page.isNotEmpty) 'Opens ${_pageLabel(page)}',
-                      'Sent $sent',
-                      'Failed $failed',
-                      if (total != null) 'Total $total',
-                      _historyDate(item),
+                      if ((scheduled || cancelled) &&
+                          scheduledLabel.isNotEmpty)
+                        'Scheduled for $scheduledLabel (Asia/Kolkata)',
+                      if (!scheduled && !cancelled) ...[
+                        'Sent $sent',
+                        'Failed $failed',
+                        if (total != null) 'Total $total',
+                        _historyDate(item),
+                      ],
+                      if ((scheduled || cancelled) &&
+                          scheduledLabel.isEmpty)
+                        _historyDate(item),
                     ].where((s) => s.isNotEmpty).join(' · '),
                     style: const TextStyle(
                       color: AppColors.grey,
                       fontSize: 12,
                     ),
                   ),
+                  if (scheduled) ...[
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton.icon(
+                        onPressed: itemId == null || cancelling
+                            ? null
+                            : () => _cancelScheduled(item),
+                        icon: const Icon(
+                          Icons.cancel_outlined,
+                          size: 18,
+                        ),
+                        label: Text(cancelling ? 'Cancelling...' : 'Cancel'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.red,
+                          side: const BorderSide(color: AppColors.red),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -3488,6 +3973,9 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
   // ── Build ──────────────────────────────────────────────────────
 
   Widget _templatePicker() {
+    final editingName = _selectedTemplate == null
+        ? ''
+        : _templateName(_selectedTemplate!);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3503,23 +3991,86 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
           icon: Icons.bookmark_outline_rounded,
           onChanged: _applyTemplate,
         ),
+        if (_editingTemplate) ...[
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  'Editing "$editingName"',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color:
+                        _templateDirty ? AppColors.amber : AppColors.green,
+                    width: 1.4,
+                  ),
+                ),
+                child: Text(
+                  _templateDirty ? 'Unsaved changes' : 'No unsaved changes',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color:
+                        _templateDirty ? AppColors.amber : AppColors.green,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         const SizedBox(height: 10),
         Wrap(
           spacing: 8,
           runSpacing: 8,
           children: [
-            OutlinedButton.icon(
-              onPressed:
-                  _savingTemplate ? null : () => _saveTemplate(update: false),
-              icon: const Icon(Icons.bookmark_add_outlined, size: 18),
-              label: const Text('Save as template'),
+            ElevatedButton.icon(
+              onPressed: _savingTemplate
+                  ? null
+                  : () => _saveTemplate(update: _editingTemplate),
+              icon: const Icon(Icons.save_outlined, size: 18),
+              label: Text(
+                _editingTemplate ? 'Save changes' : 'Save template',
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.black,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+              ),
             ),
-            if (_templateId != null) ...[
+            if (_editingTemplate) ...[
               OutlinedButton.icon(
-                onPressed:
-                    _savingTemplate ? null : () => _saveTemplate(update: true),
-                icon: const Icon(Icons.edit_outlined, size: 18),
-                label: const Text('Update template'),
+                onPressed: _savingTemplate ? null : _cancelTemplateEdit,
+                icon: const Icon(Icons.close_rounded, size: 18),
+                label: const Text('Cancel edit'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _savingTemplate
+                    ? null
+                    : () => _saveTemplate(update: false),
+                icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                label: const Text('Save as new template'),
               ),
               OutlinedButton.icon(
                 onPressed: _savingTemplate ? null : _deleteTemplate,
@@ -3570,6 +4121,7 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                     const SizedBox(height: 14),
                     TextField(
                       controller: _title,
+                      onChanged: (_) => setState(() {}),
                       textCapitalization: TextCapitalization.sentences,
                       decoration: const InputDecoration(
                         labelText: 'Title',
@@ -3580,6 +4132,7 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                     TextField(
                       controller: _body,
                       maxLines: 4,
+                      onChanged: (_) => setState(() {}),
                       textCapitalization: TextCapitalization.sentences,
                       decoration: const InputDecoration(
                         labelText: 'Message',
@@ -3616,9 +4169,13 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                       const SizedBox(height: 14),
                       _businessSelector(),
                     ],
+                    const SizedBox(height: 18),
+                    _whenSelector(),
                     const SizedBox(height: 20),
                     PremiumButton(
-                      label: 'Send notification',
+                      label: _scheduleMode
+                          ? 'Schedule notification'
+                          : 'Send notification',
                       loading: _sending,
                       onPressed: busy ? null : _send,
                     ),
@@ -3655,7 +4212,8 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                 const EmptyState(
                   icon: Icons.notifications_none_rounded,
                   title: 'No notifications yet',
-                  message: 'Sent notifications will appear here.',
+                  message:
+                      'Sent and scheduled notifications will appear here.',
                 )
               else ...[
                 for (final item in _history) _historyCard(item),
