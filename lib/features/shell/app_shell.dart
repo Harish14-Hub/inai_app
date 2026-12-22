@@ -12,12 +12,44 @@ import '../verify/verify_screen.dart';
 class AppShell extends StatefulWidget {
   const AppShell({super.key});
 
+  /// Push deep-link tab switch: set to a tab index (0 Home,
+  /// 1 Visits, 2 Verify, 3 To-Do, 4 More) and the mounted shell
+  /// switches to it. Consumed on mount too, so a request made
+  /// just before login lands on the right tab.
+  static final ValueNotifier<int?> tabRequest = ValueNotifier<int?>(null);
+
   @override
   State<AppShell> createState() => _AppShellState();
 }
 
 class _AppShellState extends State<AppShell> {
   int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final requested = AppShell.tabRequest.value;
+    if (requested != null && requested >= 0 && requested < 5) {
+      _index = requested;
+      AppShell.tabRequest.value = null;
+    }
+    AppShell.tabRequest.addListener(_onTabRequest);
+  }
+
+  @override
+  void dispose() {
+    AppShell.tabRequest.removeListener(_onTabRequest);
+    super.dispose();
+  }
+
+  void _onTabRequest() {
+    final requested = AppShell.tabRequest.value;
+    if (requested == null || !mounted) return;
+    AppShell.tabRequest.value = null;
+    if (requested >= 0 && requested < 5 && requested != _index) {
+      setState(() => _index = requested);
+    }
+  }
 
   static const List<(IconData, String)> _tabs = <(IconData, String)>[
     (Icons.home_rounded, 'Home'),
@@ -64,7 +96,7 @@ class _AppShellState extends State<AppShell> {
             borderRadius: BorderRadius.circular(34),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.22),
+                color: Colors.black.withOpacity(0.22),
                 blurRadius: 28,
                 offset: const Offset(0, 12),
               ),

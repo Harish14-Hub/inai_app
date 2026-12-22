@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:android_id/android_id.dart';
+import 'package:dio/dio.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -62,8 +64,47 @@ class PushService {
   Future<void> _registerChain = Future<void>.value();
 
   /// Tap routing hook: set from UI layer, receives message data map
-  /// (e.g. {'type': 'appointment', 'appointmentId': '12'}).
-  void Function(Map<String, dynamic> data)? onNotificationTap;
+  /// (e.g. {'type': 'appointment', 'appointmentId': '12',
+  /// 'page': 'appointments'}). Setting it flushes any tap that
+  /// arrived before the UI was ready (cold-start local notification).
+  void Function(Map<String, dynamic> data)? _onNotificationTap;
+
+  void Function(Map<String, dynamic> data)? get onNotificationTap =>
+      _onNotificationTap;
+
+  set onNotificationTap(void Function(Map<String, dynamic> data)? handler) {
+    _onNotificationTap = handler;
+    if (handler != null) flushPendingTap();
+  }
+
+  /// Tap data held until it can be routed: cold start before the UI
+  /// handler exists, or a tap while logged out (routed after login).
+  Map<String, dynamic>? _pendingTapData;
+
+  bool get hasPendingTap => _pendingTapData != null;
+
+  void storePendingTap(Map<String, dynamic> data) {
+    _pendingTapData = Map<String, dynamic>.from(data);
+  }
+
+  /// Route a held tap now, if a handler is set. Call after login /
+  /// session restore / onboarding once the home shell is on screen.
+  void flushPendingTap() {
+    final data = _pendingTapData;
+    final handler = _onNotificationTap;
+    if (data == null || handler == null) return;
+    _pendingTapData = null;
+    handler(data);
+  }
+
+  void _dispatchTap(Map<String, dynamic> data) {
+    final handler = _onNotificationTap;
+    if (handler == null) {
+      storePendingTap(data);
+    } else {
+      handler(data);
+    }
+  }
 
   void markUnavailable() => _available = false;
   bool get isAvailable => _available;
@@ -75,16 +116,18 @@ class PushService {
     await _local.initialize(
       const InitializationSettings(android: android, iOS: ios),
       onDidReceiveNotificationResponse: (response) {
-        final payload = response.payload;
-        if (payload == null || payload.isEmpty) return;
-        try {
-          final data = jsonDecode(payload);
-          if (data is Map) {
-            onNotificationTap?.call(Map<String, dynamic>.from(data));
-          }
-        } catch (_) {}
+        _dispatchPayload(response.payload);
       },
     );
+    // Tap on a local notification that cold-started the app: the
+    // response callback above does not fire for that, so read the
+    // launch details and hold the payload until the UI handler is set.
+    try {
+      final launch = await _local.getNotificationAppLaunchDetails();
+      if (launch?.didNotificationLaunchApp == true) {
+        _dispatchPayload(launch?.notificationResponse?.payload);
+      }
+    } catch (_) {}
     final androidPlugin = _local.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
     await androidPlugin?.createNotificationChannel(
@@ -100,39 +143,117 @@ class PushService {
   void _wire() {
     if (_wired || kIsWeb) return;
     _wired = true;
-    // Foreground: FCM does not show a banner, so show a local one.
-    FirebaseMessaging.onMessage.listen((message) {
-      final notification = message.notification;
-      if (notification == null) return;
-      _local.show(
-        message.hashCode,
-        notification.title ?? 'inaai',
-        notification.body ?? '',
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'inaai_default',
-            'inaai',
-            importance: Importance.high,
-            priority: Priority.high,
-          ),
-          iOS: DarwinNotificationDetails(),
-        ),
-        payload: jsonEncode(message.data),
-      );
-    });
+    // Foreground: FCM does not show a banner, so show a local one
+    // (with the big-picture image when the message carries one).
+    FirebaseMessaging.onMessage.listen(_showForeground);
     // Tap while backgrounded.
     FirebaseMessaging.onMessageOpenedApp.listen((message) {
-      onNotificationTap?.call(message.data);
+      _dispatchTap(message.data);
     });
     // Tap that cold-started the app.
     FirebaseMessaging.instance.getInitialMessage().then((message) {
-      if (message != null) onNotificationTap?.call(message.data);
+      if (message != null) _dispatchTap(message.data);
     });
     // Token rotated: re-register the device with the new token.
     FirebaseMessaging.instance.onTokenRefresh.listen((token) {
       _token = token;
       registerDevice(force: true);
     });
+  }
+
+  void _dispatchPayload(String? payload) {
+    if (payload == null || payload.isEmpty) return;
+    try {
+      final data = jsonDecode(payload);
+      if (data is Map) {
+        _dispatchTap(Map<String, dynamic>.from(data));
+      }
+    } catch (_) {}
+  }
+
+  /// Foreground banner. Image comes from the FCM notification
+  /// (android/apple imageUrl) or the data payload (imageUrl/image);
+  /// Android shows it as a big picture. Any download failure falls
+  /// back to a plain banner. Payload (deep-link data) is unchanged.
+  Future<void> _showForeground(RemoteMessage message) async {
+    final notification = message.notification;
+    final title = notification?.title ??
+        message.data['title']?.toString() ??
+        'inaai';
+    final body =
+        notification?.body ?? message.data['body']?.toString() ?? '';
+    if (notification == null && body.isEmpty && title == 'inaai') return;
+    final imageUrl = notification?.android?.imageUrl ??
+        notification?.apple?.imageUrl ??
+        message.data['imageUrl']?.toString() ??
+        message.data['image']?.toString();
+    BigPictureStyleInformation? style;
+    if (imageUrl != null && imageUrl.trim().isNotEmpty) {
+      final bytes = await _downloadImage(imageUrl.trim());
+      if (bytes != null && bytes.isNotEmpty) {
+        final bitmap = ByteArrayAndroidBitmap(bytes);
+        style = BigPictureStyleInformation(
+          bitmap,
+          largeIcon: bitmap,
+          hideExpandedLargeIcon: true,
+          contentTitle: title,
+          summaryText: body,
+        );
+      }
+    }
+    try {
+      await _local.show(
+        message.hashCode,
+        title,
+        body,
+        NotificationDetails(
+          android: AndroidNotificationDetails(
+            'inaai_default',
+            'inaai',
+            importance: Importance.high,
+            priority: Priority.high,
+            styleInformation: style,
+          ),
+          iOS: const DarwinNotificationDetails(),
+        ),
+        payload: jsonEncode(message.data),
+      );
+    } catch (_) {}
+  }
+
+  /// Image bytes for the big-picture style. No http package in the
+  /// app, so this uses dio (already a dependency, works on web too,
+  /// unlike dart:io HttpClient). Handles absolute URLs, paths
+  /// relative to the API base, and data: URIs. Capped at 5 MB.
+  Future<Uint8List?> _downloadImage(String imageUrl) async {
+    try {
+      if (imageUrl.startsWith('data:')) {
+        final comma = imageUrl.indexOf(',');
+        if (comma < 0) return null;
+        final bytes = base64Decode(imageUrl.substring(comma + 1));
+        return bytes.length > 5 * 1024 * 1024 ? null : bytes;
+      }
+      final url = imageUrl.startsWith('http://') ||
+              imageUrl.startsWith('https://')
+          ? imageUrl
+          : '${Endpoints.baseUrl}/${imageUrl.replaceAll(RegExp(r'^/+'), '')}';
+      final response = await Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 8),
+          receiveTimeout: const Duration(seconds: 8),
+        ),
+      ).get<List<int>>(
+        url,
+        options: Options(responseType: ResponseType.bytes),
+      );
+      final bytes = response.data;
+      if (bytes == null || bytes.isEmpty || bytes.length > 5 * 1024 * 1024) {
+        return null;
+      }
+      return Uint8List.fromList(bytes);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Current FCM token, requesting notification permission once per

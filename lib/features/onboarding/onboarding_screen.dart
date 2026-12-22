@@ -3,6 +3,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 
 import '../../core/api_client.dart';
 import '../../core/endpoints.dart';
+import '../../core/push_service.dart';
 import '../../core/session.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/premium_widgets.dart';
@@ -72,6 +73,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         PremiumPageRoute(builder: (_) => const AppShell()),
         (_) => false,
       );
+      // Route a push tap held while onboarding was pending.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        PushService.instance.flushPendingTap();
+      });
     } on ApiException catch (e) {
       if (mounted) showSnack(context, e.message);
     } finally {

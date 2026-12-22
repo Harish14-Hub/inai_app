@@ -7,6 +7,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 import '../../core/api_client.dart';
 import '../../core/endpoints.dart';
+import '../../core/push_service.dart';
 import '../../core/session.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/premium_widgets.dart';
@@ -62,6 +63,10 @@ class _LoginScreenState extends State<LoginScreen> {
         PremiumPageRoute(builder: (_) => homeForUser(user)),
         (_) => false,
       );
+      // Route a push tap that arrived while logged out.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        PushService.instance.flushPendingTap();
+      });
     } on ApiException catch (e) {
       if (mounted) showSnack(context, e.message);
     } catch (_) {
@@ -102,6 +107,10 @@ class _LoginScreenState extends State<LoginScreen> {
         PremiumPageRoute(builder: (_) => homeForUser(user)),
         (_) => false,
       );
+      // Route a push tap that arrived while logged out.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        PushService.instance.flushPendingTap();
+      });
     } on PlatformException catch (e) {
       if (!mounted) return;
       final hint = e.code.contains('popup') || e.code.contains('origin')

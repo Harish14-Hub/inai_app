@@ -1,4 +1,8 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/api_client.dart';
@@ -2262,9 +2266,11 @@ class _AdminTodoInsightsScreenState extends State<AdminTodoInsightsScreen> {
 
 // ─────────────────────────── Notifications ───────────────────────────
 
-/// Send a push notification to an audience (all devices, owners,
-/// team members, or one business), test-send to this device, and
-/// review send history with sent / failed counts.
+/// Compose parity with web: saved templates (pick / save / update /
+/// delete), image attachment (base64, max 500 KB), deep-link page,
+/// audiences (all / owners / team / one business / selected
+/// businesses / logged-out devices), test-send to this device, and
+/// send history + registered devices (10 per page each).
 class AdminNotificationsScreen extends StatefulWidget {
   const AdminNotificationsScreen({super.key});
 
@@ -2276,12 +2282,18 @@ class AdminNotificationsScreen extends StatefulWidget {
 class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
   final TextEditingController _title = TextEditingController();
   final TextEditingController _body = TextEditingController();
-  final TextEditingController _businessId = TextEditingController();
+  final TextEditingController _businessSearch = TextEditingController();
+  final TextEditingController _manualBusinessIds = TextEditingController();
+  final ImagePicker _picker = ImagePicker();
 
-  String _audience = 'all'; // all | owners | team | business
+  static const int _maxImageBytes = 500 * 1024;
+
+  String _audience = 'all';
+  String _page = '';
   bool _loading = true;
   bool _sending = false;
   bool _testing = false;
+  bool _savingTemplate = false;
   String? _error;
   List<Map<String, dynamic>> _history = const [];
   // Server-side pagination: only 10 rows are loaded at a time.
@@ -2298,11 +2310,36 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
   bool _devicesPaging = false;
   String? _devicesError;
 
+  // Templates + image + business selection.
+  List<Map<String, dynamic>> _templates = const [];
+  bool _templatesLoading = true;
+  int? _templateId;
+  String? _imageData;
+  Uint8List? _imageBytes;
+  String? _imageUrl;
+  List<Map<String, dynamic>> _businesses = const [];
+  bool _businessesLoading = true;
+  final Set<int> _selectedBusinessIds = <int>{};
+
   static const List<(String, String)> _audiences = <(String, String)>[
     ('all', 'All devices'),
     ('owners', 'Owners'),
     ('team', 'Team members'),
     ('business', 'One business'),
+    ('businesses', 'Selected businesses'),
+    ('logged_out', 'Logged-out devices'),
+  ];
+
+  static const List<(String, String)> _pages = <(String, String)>[
+    ('', 'No page (open app)'),
+    ('dashboard', 'Dashboard'),
+    ('appointments', 'Appointments'),
+    ('todos', 'Daily To-Do'),
+    ('templates', 'Templates'),
+    ('team', 'Team'),
+    ('billing', 'Billing'),
+    ('verification', 'Verification'),
+    ('profile', 'Profile'),
   ];
 
   @override
@@ -2315,7 +2352,8 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
   void dispose() {
     _title.dispose();
     _body.dispose();
-    _businessId.dispose();
+    _businessSearch.dispose();
+    _manualBusinessIds.dispose();
     super.dispose();
   }
 
@@ -2326,18 +2364,21 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     return _audience;
   }
 
-  /// History may come back as a bare list or wrapped in a map under
-  /// one of these keys; accept both.
-  List<Map<String, dynamic>> _parseHistory(dynamic data) {
+  String _pageLabel(String page) {
+    for (final (value, label) in _pages) {
+      if (value == page) return label;
+    }
+    return page;
+  }
+
+  bool get _needsBusiness =>
+      _audience == 'business' || _audience == 'businesses';
+
+  /// Lists may come back bare or wrapped under one of these keys.
+  List<Map<String, dynamic>> _parseList(dynamic data, List<String> keys) {
     if (data is List) return asMapList(data);
     final map = asMap(data);
-    for (final key in const [
-      'items',
-      'campaigns',
-      'notifications',
-      'history',
-      'data',
-    ]) {
+    for (final key in keys) {
       if (map[key] is List) return asMapList(map[key]);
     }
     return const [];
@@ -2352,8 +2393,16 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     return total <= 0 ? 1 : ((total + _pageSize - 1) ~/ _pageSize);
   }
 
+  int? _idOf(Map<String, dynamic> item) =>
+      (item['id'] as num?)?.toInt() ?? int.tryParse('${item['id'] ?? ''}');
+
   Future<void> _load() async {
-    await Future.wait([_loadHistory(), _loadDevices()]);
+    await Future.wait([
+      _loadHistory(),
+      _loadDevices(),
+      _loadTemplates(),
+      _loadBusinesses(),
+    ]);
   }
 
   Future<void> _loadHistory({int? page}) async {
@@ -2364,7 +2413,13 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
         query: <String, dynamic>{'page': target, 'limit': _pageSize},
       );
       if (!mounted) return;
-      final items = _parseHistory(data);
+      final items = _parseList(data, const [
+        'items',
+        'campaigns',
+        'notifications',
+        'history',
+        'data',
+      ]);
       final total = _totalOf(data, items.length);
       setState(() {
         _history = items;
@@ -2391,15 +2446,6 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     }
   }
 
-  List<Map<String, dynamic>> _parseDevices(dynamic data) {
-    if (data is List) return asMapList(data);
-    final map = asMap(data);
-    for (final key in const ['devices', 'items', 'results', 'data']) {
-      if (map[key] is List) return asMapList(map[key]);
-    }
-    return const [];
-  }
-
   Future<void> _loadDevices({int? page}) async {
     final target = page ?? _devicesPage;
     try {
@@ -2408,7 +2454,12 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
         query: <String, dynamic>{'page': target, 'limit': _pageSize},
       );
       if (!mounted) return;
-      final items = _parseDevices(data);
+      final items = _parseList(data, const [
+        'devices',
+        'items',
+        'results',
+        'data',
+      ]);
       final total = _totalOf(data, items.length);
       setState(() {
         _devices = items;
@@ -2435,6 +2486,70 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     }
   }
 
+  Future<void> _loadTemplates() async {
+    try {
+      final data =
+          await ApiClient.instance.get(Endpoints.adminNotificationTemplates);
+      if (!mounted) return;
+      setState(() {
+        _templates = _parseList(data, const [
+          'templates',
+          'items',
+          'data',
+        ]);
+        _templatesLoading = false;
+        if (_templateId != null &&
+            !_templates.any((t) => _idOf(t) == _templateId)) {
+          _templateId = null;
+        }
+      });
+    } catch (_) {
+      // Templates are optional for sending; keep compose usable.
+      if (mounted) setState(() => _templatesLoading = false);
+    }
+  }
+
+  /// Business list for the one/selected-business audiences. Primary
+  /// source is the admin export-options list; fallback derives the
+  /// businesses from owner accounts.
+  Future<void> _loadBusinesses() async {
+    var businesses = <Map<String, dynamic>>[];
+    try {
+      final data =
+          await ApiClient.instance.get(Endpoints.adminTodoExportOptions);
+      businesses = _parseList(data, const ['businesses', 'items', 'data']);
+    } catch (_) {}
+    if (businesses.isEmpty) {
+      try {
+        final data = await ApiClient.instance.get(
+          Endpoints.adminUsers,
+          query: <String, dynamic>{'limit': 100, 'role': 'OWNER'},
+        );
+        final seen = <int>{};
+        for (final user in _parseList(data, const ['items', 'users', 'data'])) {
+          for (final business in asMapList(user['ownedBusinesses'])) {
+            final id = _idOf(business);
+            if (id != null && seen.add(id)) businesses.add(business);
+          }
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    businesses.sort(
+      (a, b) => _businessName(a).toLowerCase().compareTo(
+            _businessName(b).toLowerCase(),
+          ),
+    );
+    setState(() {
+      _businesses = businesses;
+      _businessesLoading = false;
+    });
+  }
+
+  String _businessName(Map<String, dynamic> business) =>
+      (business['name'] ?? business['businessName'])?.toString() ??
+      'Business #${_idOf(business) ?? ''}';
+
   Future<void> _historyToPage(int page) async {
     if (_historyPaging || page < 1 || page > _historyTotalPages) return;
     setState(() => _historyPaging = true);
@@ -2447,6 +2562,827 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     setState(() => _devicesPaging = true);
     await _loadDevices(page: page);
     if (mounted) setState(() => _devicesPaging = false);
+  }
+
+  // ── Templates ──────────────────────────────────────────────────
+
+  Map<String, dynamic>? get _selectedTemplate {
+    for (final template in _templates) {
+      if (_idOf(template) == _templateId) return template;
+    }
+    return null;
+  }
+
+  String _templateName(Map<String, dynamic> template) =>
+      (template['name'] ?? template['title'])?.toString() ??
+      'Template #${_idOf(template) ?? ''}';
+
+  void _applyTemplate(int? id) {
+    setState(() => _templateId = id);
+    if (id == null) return;
+    final template = _selectedTemplate;
+    if (template == null) return;
+    setState(() {
+      _title.text = template['title']?.toString() ?? '';
+      _body.text =
+          (template['body'] ?? template['message'])?.toString() ?? '';
+      final page = template['page']?.toString() ?? '';
+      _page = _pages.any((p) => p.$1 == page) ? page : '';
+      final audience = template['audience']?.toString() ?? '';
+      if (_audiences.any((a) => a.$1 == audience)) _audience = audience;
+      _selectedBusinessIds
+        ..clear()
+        ..addAll(
+          (template['businessIds'] as List? ?? const [])
+              .map((e) => int.tryParse(e.toString()))
+              .whereType<int>(),
+        );
+      final single = int.tryParse('${template['businessId'] ?? ''}');
+      if (single != null) _selectedBusinessIds.add(single);
+      _setImageFromValues(
+        template['imageData']?.toString(),
+        template['imageUrl']?.toString(),
+      );
+    });
+  }
+
+  /// Image state from a template/history item: data URI wins (it is
+  /// what gets sent), otherwise a remote URL is previewed only.
+  void _setImageFromValues(String? imageData, String? imageUrl) {
+    _imageData = null;
+    _imageBytes = null;
+    _imageUrl = null;
+    if (imageData != null && imageData.isNotEmpty) {
+      _imageData = imageData;
+      _imageBytes = _decodeDataUri(imageData);
+    } else if (imageUrl != null && imageUrl.isNotEmpty) {
+      _imageUrl = imageUrl;
+    }
+  }
+
+  Uint8List? _decodeDataUri(String value) {
+    try {
+      final comma = value.indexOf(',');
+      return base64Decode(comma >= 0 ? value.substring(comma + 1) : value);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic> _templatePayload(String name) {
+    return <String, dynamic>{
+      'name': name,
+      'title': _title.text.trim(),
+      'body': _body.text.trim(),
+      'audience': _audience,
+      if (_page.isNotEmpty) 'page': _page,
+      if (_imageData != null) 'imageData': _imageData,
+      if (_audience == 'business' && _selectedIds().isNotEmpty)
+        'businessId': _selectedIds().first,
+      if (_audience == 'businesses') 'businessIds': _selectedIds(),
+    };
+  }
+
+  Future<String?> _askTemplateName(String initial) async {
+    final controller = TextEditingController(text: initial);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Template name'),
+        content: TextField(
+          controller: controller,
+          textCapitalization: TextCapitalization.sentences,
+          decoration: const InputDecoration(
+            labelText: 'Name',
+            hintText: 'For example, Festival offer',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(controller.text.trim()),
+            child: const Text(
+              'Save',
+              style: TextStyle(
+                color: AppColors.black,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    return (name == null || name.isEmpty) ? null : name;
+  }
+
+  Future<void> _saveTemplate({required bool update}) async {
+    if (_title.text.trim().isEmpty || _body.text.trim().isEmpty) {
+      showSnack(context, 'Enter a title and a message first.');
+      return;
+    }
+    final existing = update ? _selectedTemplate : null;
+    if (update && existing == null) return;
+    final name = await _askTemplateName(
+      existing != null ? _templateName(existing) : _title.text.trim(),
+    );
+    if (name == null || !mounted) return;
+    setState(() => _savingTemplate = true);
+    try {
+      dynamic data;
+      if (update) {
+        final path = Endpoints.adminNotificationTemplate(_templateId);
+        try {
+          data = await ApiClient.instance.put(path, _templatePayload(name));
+        } on ApiException catch (e) {
+          if (e.statusCode != 404 && e.statusCode != 405) rethrow;
+          data = await ApiClient.instance.patch(path, _templatePayload(name));
+        }
+      } else {
+        data = await ApiClient.instance.post(
+          Endpoints.adminNotificationTemplates,
+          _templatePayload(name),
+        );
+      }
+      if (!mounted) return;
+      final saved = asMap(data);
+      final savedId = _idOf(saved) ?? _idOf(asMap(saved['template']));
+      await _loadTemplates();
+      if (!mounted) return;
+      setState(() => _templateId = savedId ?? _templateId);
+      showSnack(
+        context,
+        update ? 'Template updated.' : 'Template saved.',
+      );
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) showSnack(context, 'Could not save the template.');
+    } finally {
+      if (mounted) setState(() => _savingTemplate = false);
+    }
+  }
+
+  Future<void> _deleteTemplate() async {
+    final template = _selectedTemplate;
+    if (template == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete template?'),
+        content: Text('"${_templateName(template)}" will be deleted.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text(
+              'Delete',
+              style: TextStyle(
+                color: AppColors.red,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _savingTemplate = true);
+    try {
+      await ApiClient.instance
+          .delete(Endpoints.adminNotificationTemplate(_templateId));
+      if (!mounted) return;
+      setState(() => _templateId = null);
+      await _loadTemplates();
+      if (mounted) showSnack(context, 'Template deleted.');
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) showSnack(context, 'Could not delete the template.');
+    } finally {
+      if (mounted) setState(() => _savingTemplate = false);
+    }
+  }
+
+  // ── Image ──────────────────────────────────────────────────────
+
+  Future<void> _pickImage() async {
+    try {
+      final picked = await _picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1200,
+        maxHeight: 1200,
+        imageQuality: 85,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      if (!mounted) return;
+      if (bytes.length > _maxImageBytes) {
+        showSnack(
+          context,
+          'Image is larger than 500 KB. Choose a smaller image.',
+        );
+        return;
+      }
+      final name = picked.name.toLowerCase();
+      final mime = picked.mimeType?.toLowerCase();
+      final type = (mime == 'image/png' || name.endsWith('.png'))
+          ? 'image/png'
+          : (mime == 'image/webp' || name.endsWith('.webp'))
+              ? 'image/webp'
+              : 'image/jpeg';
+      setState(() {
+        _imageBytes = bytes;
+        _imageData = 'data:$type;base64,${base64Encode(bytes)}';
+        _imageUrl = null;
+      });
+    } catch (_) {
+      if (mounted) showSnack(context, 'Could not pick that image.');
+    }
+  }
+
+  void _removeImage() {
+    setState(() {
+      _imageData = null;
+      _imageBytes = null;
+      _imageUrl = null;
+    });
+  }
+
+  String _absoluteImageUrl(String url) {
+    if (url.startsWith('http://') || url.startsWith('https://')) return url;
+    return '${Endpoints.baseUrl}/${url.replaceAll(RegExp(r'^/+'), '')}';
+  }
+
+  Widget _imagePreview() {
+    final Widget image;
+    if (_imageBytes != null) {
+      image = Image.memory(
+        _imageBytes!,
+        height: 170,
+        width: double.infinity,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => const SizedBox(height: 170),
+      );
+    } else if (_imageUrl != null) {
+      image = Image.network(
+        _absoluteImageUrl(_imageUrl!),
+        height: 170,
+        width: double.infinity,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => const SizedBox(height: 170),
+      );
+    } else {
+      return const SizedBox.shrink();
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(18),
+          child: Container(
+            decoration: BoxDecoration(
+              border: Border.all(color: AppColors.green, width: 1.4),
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: image,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                _imageBytes != null
+                    ? 'Image attached (${(_imageBytes!.length / 1024).round()} KB)'
+                    : 'Image from template',
+                style: const TextStyle(color: AppColors.grey, fontSize: 12),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _pickImage,
+              icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+              label: const Text('Change'),
+            ),
+            TextButton.icon(
+              onPressed: _removeImage,
+              icon: const Icon(Icons.close_rounded, size: 18),
+              label: const Text('Remove'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // ── Business selection ─────────────────────────────────────────
+
+  List<int> _selectedIds() {
+    if (_selectedBusinessIds.isNotEmpty) {
+      return _selectedBusinessIds.toList()..sort();
+    }
+    return _manualBusinessIds.text
+        .split(',')
+        .map((e) => int.tryParse(e.trim()))
+        .whereType<int>()
+        .where((id) => id > 0)
+        .toList();
+  }
+
+  Widget _businessSelector() {
+    if (_businessesLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Text(
+          'Loading businesses...',
+          style: TextStyle(color: AppColors.grey),
+        ),
+      );
+    }
+    if (_businesses.isEmpty) {
+      return TextField(
+        controller: _manualBusinessIds,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          labelText: _audience == 'business'
+              ? 'Business ID'
+              : 'Business IDs (comma separated)',
+          hintText: _audience == 'business' ? 'Enter the business ID' : '1, 2, 3',
+        ),
+      );
+    }
+    final query = _businessSearch.text.trim().toLowerCase();
+    final filtered = _businesses.where((business) {
+      if (query.isEmpty) return true;
+      return _businessName(business).toLowerCase().contains(query) ||
+          '${_idOf(business) ?? ''}'.contains(query);
+    }).toList();
+    final shown = filtered.take(50).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          controller: _businessSearch,
+          onChanged: (_) => setState(() {}),
+          decoration: const InputDecoration(
+            labelText: 'Search businesses',
+            hintText: 'Search by name or ID',
+            prefixIcon: Icon(Icons.search_rounded),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                _audience == 'business'
+                    ? 'Select one business'
+                    : '${_selectedBusinessIds.length} selected',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+            if (_selectedBusinessIds.isNotEmpty)
+              TextButton(
+                onPressed: () =>
+                    setState(() => _selectedBusinessIds.clear()),
+                child: const Text('Clear'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 300),
+          child: SingleChildScrollView(
+            child: Column(
+              children: [
+                if (shown.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Text(
+                      'No businesses match that search.',
+                      style: TextStyle(color: AppColors.grey),
+                    ),
+                  ),
+                for (final business in shown)
+                  if (_idOf(business) != null)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: _selectedBusinessIds
+                                  .contains(_idOf(business))
+                              ? AppColors.green
+                              : AppColors.line,
+                          width: _selectedBusinessIds
+                                  .contains(_idOf(business))
+                              ? 1.4
+                              : 1,
+                        ),
+                      ),
+                      child: CheckboxListTile(
+                        dense: true,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        activeColor: AppColors.black,
+                        checkColor: AppColors.yellow,
+                        value:
+                            _selectedBusinessIds.contains(_idOf(business)),
+                        title: Text(
+                          _businessName(business),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          <String>[
+                            '#${_idOf(business)}',
+                            if (business['category'] != null)
+                              business['category'].toString(),
+                            if (business['ownerName'] != null)
+                              business['ownerName'].toString(),
+                          ].join(' · '),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        onChanged: (checked) {
+                          final id = _idOf(business)!;
+                          setState(() {
+                            if (_audience == 'business') {
+                              _selectedBusinessIds.clear();
+                              if (checked == true) {
+                                _selectedBusinessIds.add(id);
+                              }
+                            } else if (checked == true) {
+                              _selectedBusinessIds.add(id);
+                            } else {
+                              _selectedBusinessIds.remove(id);
+                            }
+                          });
+                        },
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ),
+        if (filtered.length > shown.length)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'Showing first ${shown.length} of ${filtered.length}. '
+              'Search to narrow the list.',
+              style: const TextStyle(color: AppColors.grey, fontSize: 12),
+            ),
+          ),
+      ],
+    );
+  }
+
+  // ── Send ───────────────────────────────────────────────────────
+
+  bool _validate({required bool requireText, bool checkBusiness = true}) {
+    if (requireText &&
+        (_title.text.trim().isEmpty || _body.text.trim().isEmpty)) {
+      showSnack(context, 'Enter a title and a message.');
+      return false;
+    }
+    if (checkBusiness && _needsBusiness && _selectedIds().isEmpty) {
+      showSnack(
+        context,
+        _audience == 'business'
+            ? 'Select a business.'
+            : 'Select at least one business.',
+      );
+      return false;
+    }
+    return true;
+  }
+
+  String _resultMessage(String fallback, dynamic data) {
+    final map = asMap(data);
+    final sent = _count(map, const ['sentCount', 'successCount', 'sent']);
+    final failed =
+        _count(map, const ['failedCount', 'failureCount', 'failed']);
+    if (sent == null && failed == null) return fallback;
+    return '$fallback Sent ${sent ?? 0}, failed ${failed ?? 0}.';
+  }
+
+  Map<String, dynamic> _composeExtras() {
+    return <String, dynamic>{
+      if (_imageData != null) 'imageData': _imageData,
+      if (_page.isNotEmpty) 'page': _page,
+      if (_templateId != null) 'templateId': _templateId,
+    };
+  }
+
+  Future<void> _send() async {
+    if (!_validate(requireText: true)) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Send notification?'),
+        content: Text(
+          '"${_title.text.trim()}" will be sent to '
+          '${_audienceLabel.toLowerCase()}'
+          '${_needsBusiness ? ' (${_selectedIds().length} selected)' : ''}'
+          '${_page.isNotEmpty ? ' and open ${_pageLabel(_page)} on tap' : ''}.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text(
+              'Send',
+              style: TextStyle(
+                color: AppColors.black,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _sending = true);
+    try {
+      final ids = _selectedIds();
+      final data = await ApiClient.instance.post(
+        Endpoints.adminNotifications,
+        <String, dynamic>{
+          'title': _title.text.trim(),
+          'body': _body.text.trim(),
+          'audience': _audience,
+          if (_audience == 'business' && ids.isNotEmpty)
+            'businessId': ids.first,
+          if (_audience == 'businesses') 'businessIds': ids,
+          ..._composeExtras(),
+        },
+      );
+      if (!mounted) return;
+      showSnack(context, _resultMessage('Notification sent.', data));
+      _title.clear();
+      _body.clear();
+      setState(() {
+        _templateId = null;
+        _imageData = null;
+        _imageBytes = null;
+        _imageUrl = null;
+      });
+      _historyPage = 1;
+      await _loadHistory();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showSnack(context, 'Could not send the notification.');
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  /// Test-send to this device only, with the same image/page as the
+  /// compose form so the deep link can be checked. The device is
+  /// registered (and linked to the signed-in admin) first.
+  Future<void> _testSend() async {
+    if (!_validate(requireText: false, checkBusiness: false)) return;
+    setState(() => _testing = true);
+    try {
+      await PushService.instance.registerDevice(force: true);
+      final deviceId = await PushService.instance.currentDeviceId();
+      final title =
+          _title.text.trim().isEmpty ? 'inaai test' : _title.text.trim();
+      final body = _body.text.trim().isEmpty
+          ? 'This is a test notification.'
+          : _body.text.trim();
+      final data = await ApiClient.instance.post(
+        Endpoints.adminNotificationTest,
+        <String, dynamic>{
+          'title': title,
+          'body': body,
+          if (deviceId != null) 'deviceId': deviceId,
+          ..._composeExtras(),
+        },
+      );
+      if (!mounted) return;
+      showSnack(
+        context,
+        _resultMessage('Test sent to this device.', data),
+      );
+      _historyPage = 1;
+      await _loadHistory();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showSnack(context, 'Could not send the test notification.');
+      }
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
+  }
+
+  int? _count(Map<String, dynamic> map, List<String> keys) {
+    for (final key in keys) {
+      final value = map[key];
+      if (value is num) return value.toInt();
+      final parsed = int.tryParse(value?.toString() ?? '');
+      if (parsed != null) return parsed;
+    }
+    return null;
+  }
+
+  // ── History + devices ──────────────────────────────────────────
+
+  String _historyAudience(Map<String, dynamic> item) {
+    final audience = item['audience']?.toString() ?? '';
+    for (final (value, label) in _audiences) {
+      if (value == audience) {
+        if (audience == 'business' && item['businessId'] != null) {
+          return '$label #${item['businessId']}';
+        }
+        if (audience == 'businesses' && item['businessIds'] is List) {
+          final ids = item['businessIds'] as List;
+          return '$label (${ids.length})';
+        }
+        return label;
+      }
+    }
+    return audience.isEmpty ? 'All devices' : audience;
+  }
+
+  String _historyDate(Map<String, dynamic> item) {
+    final date = DateTime.tryParse(
+      (item['sentAt'] ?? item['createdAt'])?.toString() ?? '',
+    );
+    return date == null
+        ? ''
+        : DateFormat('d MMM yyyy, h:mm a').format(date.toLocal());
+  }
+
+  /// Status pill: coloured border and text only, no dot.
+  Widget _statusPill(Map<String, dynamic> item) {
+    final sent =
+        _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
+    final failed =
+        _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
+    var status = item['status']?.toString().toUpperCase() ?? '';
+    if (status.isEmpty) {
+      status = failed > 0 && sent == 0
+          ? 'FAILED'
+          : failed > 0
+              ? 'PARTIAL'
+              : 'SENT';
+    }
+    final (label, color) = switch (status) {
+      'SENT' || 'SUCCESS' || 'COMPLETED' => ('Sent', AppColors.green),
+      'FAILED' || 'FAILURE' => ('Failed', AppColors.red),
+      'PARTIAL' => ('Partial', AppColors.amber),
+      'PENDING' || 'QUEUED' || 'SENDING' => ('Sending', AppColors.amber),
+      _ => (status, AppColors.grey),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color, width: 1.4),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  Widget? _historyThumb(Map<String, dynamic> item) {
+    final imageData = item['imageData']?.toString();
+    final imageUrl =
+        (item['imageUrl'] ?? item['image'])?.toString();
+    Widget? image;
+    if (imageData != null && imageData.isNotEmpty) {
+      final bytes = _decodeDataUri(imageData);
+      if (bytes != null) {
+        image = Image.memory(
+          bytes,
+          width: 56,
+          height: 56,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+        );
+      }
+    }
+    if (image == null && imageUrl != null && imageUrl.isNotEmpty) {
+      image = imageUrl.startsWith('data:')
+          ? Image.memory(
+              _decodeDataUri(imageUrl) ?? Uint8List(0),
+              width: 56,
+              height: 56,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            )
+          : Image.network(
+              _absoluteImageUrl(imageUrl),
+              width: 56,
+              height: 56,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            );
+    }
+    if (image == null) return null;
+    return Padding(
+      padding: const EdgeInsets.only(right: 12),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: image,
+      ),
+    );
+  }
+
+  Widget _historyCard(Map<String, dynamic> item) {
+    final sent =
+        _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
+    final failed =
+        _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
+    final total = _count(
+      item,
+      const ['totalCount', 'recipientCount', 'recipients', 'total'],
+    );
+    final body = (item['body'] ?? item['message'])?.toString() ?? '';
+    final page = item['page']?.toString() ?? '';
+    final thumb = _historyThumb(item);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: PremiumCard(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (thumb != null) thumb,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          item['title']?.toString() ?? 'Notification',
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      _statusPill(item),
+                    ],
+                  ),
+                  if (body.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      body,
+                      style: const TextStyle(
+                        color: AppColors.grey,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Text(
+                    <String>[
+                      _historyAudience(item),
+                      if (page.isNotEmpty) 'Opens ${_pageLabel(page)}',
+                      'Sent $sent',
+                      'Failed $failed',
+                      if (total != null) 'Total $total',
+                      _historyDate(item),
+                    ].where((s) => s.isNotEmpty).join(' · '),
+                    style: const TextStyle(
+                      color: AppColors.grey,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _paginationBar({
@@ -2549,256 +3485,58 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
     );
   }
 
-  bool _validate({required bool requireText, bool checkBusiness = true}) {
-    if (requireText &&
-        (_title.text.trim().isEmpty || _body.text.trim().isEmpty)) {
-      showSnack(context, 'Enter a title and a message.');
-      return false;
-    }
-    if (checkBusiness && _audience == 'business') {
-      final id = int.tryParse(_businessId.text.trim());
-      if (id == null || id <= 0) {
-        showSnack(context, 'Enter a valid business ID.');
-        return false;
-      }
-    }
-    return true;
-  }
+  // ── Build ──────────────────────────────────────────────────────
 
-  String _resultMessage(String fallback, dynamic data) {
-    final map = asMap(data);
-    final sent = _count(map, const ['sentCount', 'successCount', 'sent']);
-    final failed =
-        _count(map, const ['failedCount', 'failureCount', 'failed']);
-    if (sent == null && failed == null) return fallback;
-    return '$fallback Sent ${sent ?? 0}, failed ${failed ?? 0}.';
-  }
-
-  Future<void> _send() async {
-    if (!_validate(requireText: true)) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Send notification?'),
-        content: Text(
-          '"${_title.text.trim()}" will be sent to '
-          '${_audienceLabel.toLowerCase()}.',
+  Widget _templatePicker() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InaaiDropdown<int?>(
+          label: 'Template',
+          value: _templateId,
+          options: <(int?, String)>[
+            (null, _templatesLoading ? 'Loading templates...' : 'No template'),
+            for (final template in _templates)
+              if (_idOf(template) != null)
+                (_idOf(template), _templateName(template)),
+          ],
+          icon: Icons.bookmark_outline_rounded,
+          onChanged: _applyTemplate,
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text(
-              'Send',
-              style: TextStyle(
-                color: AppColors.black,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    setState(() => _sending = true);
-    try {
-      final data = await ApiClient.instance.post(
-        Endpoints.adminNotifications,
-        <String, dynamic>{
-          'title': _title.text.trim(),
-          'body': _body.text.trim(),
-          'audience': _audience,
-          if (_audience == 'business')
-            'businessId': int.parse(_businessId.text.trim()),
-        },
-      );
-      if (!mounted) return;
-      showSnack(context, _resultMessage('Notification sent.', data));
-      _title.clear();
-      _body.clear();
-      _historyPage = 1;
-      await _load();
-    } on ApiException catch (e) {
-      if (mounted) showSnack(context, e.message);
-    } catch (_) {
-      if (mounted) {
-        showSnack(context, 'Could not send the notification.');
-      }
-    } finally {
-      if (mounted) setState(() => _sending = false);
-    }
-  }
-
-  /// Test-send to this device only. The device is registered (and
-  /// linked to the signed-in admin) first, so the backend can find
-  /// it even if this is the first open after signing in.
-  Future<void> _testSend() async {
-    if (!_validate(requireText: false, checkBusiness: false)) return;
-    setState(() => _testing = true);
-    try {
-      await PushService.instance.registerDevice(force: true);
-      final deviceId = await PushService.instance.currentDeviceId();
-      final title =
-          _title.text.trim().isEmpty ? 'inaai test' : _title.text.trim();
-      final body = _body.text.trim().isEmpty
-          ? 'This is a test notification.'
-          : _body.text.trim();
-      final data = await ApiClient.instance.post(
-        Endpoints.adminNotificationTest,
-        <String, dynamic>{
-          'title': title,
-          'body': body,
-          if (deviceId != null) 'deviceId': deviceId,
-        },
-      );
-      if (!mounted) return;
-      showSnack(
-        context,
-        _resultMessage('Test sent to this device.', data),
-      );
-      _historyPage = 1;
-      await _load();
-    } on ApiException catch (e) {
-      if (mounted) showSnack(context, e.message);
-    } catch (_) {
-      if (mounted) {
-        showSnack(context, 'Could not send the test notification.');
-      }
-    } finally {
-      if (mounted) setState(() => _testing = false);
-    }
-  }
-
-  int? _count(Map<String, dynamic> map, List<String> keys) {
-    for (final key in keys) {
-      final value = map[key];
-      if (value is num) return value.toInt();
-      final parsed = int.tryParse(value?.toString() ?? '');
-      if (parsed != null) return parsed;
-    }
-    return null;
-  }
-
-  String _historyAudience(Map<String, dynamic> item) {
-    final audience = item['audience']?.toString() ?? '';
-    for (final (value, label) in _audiences) {
-      if (value == audience) {
-        return audience == 'business' && item['businessId'] != null
-            ? '$label #${item['businessId']}'
-            : label;
-      }
-    }
-    return audience.isEmpty ? 'All devices' : audience;
-  }
-
-  String _historyDate(Map<String, dynamic> item) {
-    final date = DateTime.tryParse(
-      (item['sentAt'] ?? item['createdAt'])?.toString() ?? '',
-    );
-    return date == null
-        ? ''
-        : DateFormat('d MMM yyyy, h:mm a').format(date.toLocal());
-  }
-
-  /// Status pill: coloured border and text only, no dot.
-  Widget _statusPill(Map<String, dynamic> item) {
-    final sent =
-        _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
-    final failed =
-        _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
-    var status = item['status']?.toString().toUpperCase() ?? '';
-    if (status.isEmpty) {
-      status = failed > 0 && sent == 0
-          ? 'FAILED'
-          : failed > 0
-              ? 'PARTIAL'
-              : 'SENT';
-    }
-    final (label, color) = switch (status) {
-      'SENT' || 'SUCCESS' || 'COMPLETED' => ('Sent', AppColors.green),
-      'FAILED' || 'FAILURE' => ('Failed', AppColors.red),
-      'PARTIAL' => ('Partial', AppColors.amber),
-      'PENDING' || 'QUEUED' || 'SENDING' => ('Sending', AppColors.amber),
-      _ => (status, AppColors.grey),
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color, width: 1.4),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-          color: color,
-        ),
-      ),
-    );
-  }
-
-  Widget _historyCard(Map<String, dynamic> item) {
-    final sent =
-        _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
-    final failed =
-        _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
-    final total = _count(
-      item,
-      const ['totalCount', 'recipientCount', 'recipients', 'total'],
-    );
-    final body = (item['body'] ?? item['message'])?.toString() ?? '';
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: PremiumCard(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Text(
-                    item['title']?.toString() ?? 'Notification',
-                    style: const TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                _statusPill(item),
-              ],
+            OutlinedButton.icon(
+              onPressed:
+                  _savingTemplate ? null : () => _saveTemplate(update: false),
+              icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+              label: const Text('Save as template'),
             ),
-            if (body.isNotEmpty) ...[
-              const SizedBox(height: 3),
-              Text(
-                body,
-                style: const TextStyle(color: AppColors.grey, fontSize: 13),
+            if (_templateId != null) ...[
+              OutlinedButton.icon(
+                onPressed:
+                    _savingTemplate ? null : () => _saveTemplate(update: true),
+                icon: const Icon(Icons.edit_outlined, size: 18),
+                label: const Text('Update template'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _savingTemplate ? null : _deleteTemplate,
+                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                label: const Text('Delete template'),
               ),
             ],
-            const SizedBox(height: 8),
-            Text(
-              <String>[
-                _historyAudience(item),
-                'Sent $sent',
-                'Failed $failed',
-                if (total != null) 'Total $total',
-                _historyDate(item),
-              ].where((s) => s.isNotEmpty).join(' · '),
-              style: const TextStyle(color: AppColors.grey, fontSize: 12),
-            ),
           ],
         ),
-      ),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final busy = _sending || _testing;
+    final hasImage = _imageBytes != null || _imageUrl != null;
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.white,
@@ -2828,6 +3566,8 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                       ),
                     ),
                     const SizedBox(height: 16),
+                    _templatePicker(),
+                    const SizedBox(height: 14),
                     TextField(
                       controller: _title,
                       textCapitalization: TextCapitalization.sentences,
@@ -2847,6 +3587,23 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                       ),
                     ),
                     const SizedBox(height: 14),
+                    if (hasImage)
+                      _imagePreview()
+                    else
+                      OutlinedButton.icon(
+                        onPressed: _pickImage,
+                        icon: const Icon(Icons.image_outlined, size: 18),
+                        label: const Text('Add image (max 500 KB)'),
+                      ),
+                    const SizedBox(height: 14),
+                    InaaiDropdown<String>(
+                      label: 'Open on tap',
+                      value: _page,
+                      options: _pages,
+                      icon: Icons.open_in_new_rounded,
+                      onChanged: (value) => setState(() => _page = value),
+                    ),
+                    const SizedBox(height: 14),
                     InaaiDropdown<String>(
                       label: 'Audience',
                       value: _audience,
@@ -2855,16 +3612,9 @@ class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
                       onChanged: (value) =>
                           setState(() => _audience = value),
                     ),
-                    if (_audience == 'business') ...[
+                    if (_needsBusiness) ...[
                       const SizedBox(height: 14),
-                      TextField(
-                        controller: _businessId,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Business ID',
-                          hintText: 'Enter the business ID',
-                        ),
-                      ),
+                      _businessSelector(),
                     ],
                     const SizedBox(height: 20),
                     PremiumButton(

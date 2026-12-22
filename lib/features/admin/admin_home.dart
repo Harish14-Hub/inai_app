@@ -19,12 +19,43 @@ import 'admin_screens.dart';
 class AdminHomeScreen extends StatefulWidget {
   const AdminHomeScreen({super.key});
 
+  /// Push deep-link tab switch: set to a tab index (0 Home,
+  /// 1 Users, 2 Plans, 3 Passes, 4 More) and the mounted shell
+  /// switches to it. Consumed on mount too.
+  static final ValueNotifier<int?> tabRequest = ValueNotifier<int?>(null);
+
   @override
   State<AdminHomeScreen> createState() => _AdminHomeScreenState();
 }
 
 class _AdminHomeScreenState extends State<AdminHomeScreen> {
   int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final requested = AdminHomeScreen.tabRequest.value;
+    if (requested != null && requested >= 0 && requested < 5) {
+      _index = requested;
+      AdminHomeScreen.tabRequest.value = null;
+    }
+    AdminHomeScreen.tabRequest.addListener(_onTabRequest);
+  }
+
+  @override
+  void dispose() {
+    AdminHomeScreen.tabRequest.removeListener(_onTabRequest);
+    super.dispose();
+  }
+
+  void _onTabRequest() {
+    final requested = AdminHomeScreen.tabRequest.value;
+    if (requested == null || !mounted) return;
+    AdminHomeScreen.tabRequest.value = null;
+    if (requested >= 0 && requested < 5 && requested != _index) {
+      setState(() => _index = requested);
+    }
+  }
 
   static const List<(IconData, String)> _tabs = <(IconData, String)>[
     (Icons.dashboard_rounded, 'Home'),

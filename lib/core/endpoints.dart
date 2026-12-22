@@ -153,4 +153,13 @@ class Endpoints {
       '/api/admin/notifications/test';
   static const String adminNotificationDevices =
       '/api/admin/notifications/devices';
+
+  // Admin push templates: GET list, POST create, PUT/PATCH update,
+  // DELETE remove. Send payload: {title, body, audience, businessId,
+  // businessIds, imageData, page, templateId}; audiences: all,
+  // owners, team, business, businesses, logged_out.
+  static const String adminNotificationTemplates =
+      '/api/admin/notifications/templates';
+  static String adminNotificationTemplate(Object? id) =>
+      '/api/admin/notifications/templates/$id';
 }
