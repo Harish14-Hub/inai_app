@@ -46,6 +46,13 @@ class Endpoints {
   /// POST {token, platform} with auth; DELETE {token} on logout.
   static const String fcmToken = '/api/auth/fcm-token';
 
+  // Devices. Register is optional-auth: called on every app open and
+  // resume (logged out too) so lastSeen stays fresh; when an auth
+  // header is present the backend links the device to that user.
+  // Unlink clears the user link on logout, keeping the device row.
+  static const String deviceRegister = '/api/devices/register';
+  static const String deviceUnlink = '/api/devices/unlink';
+
   // Business
   static const String business = '/api/business';
   static String businessById(Object? id) => '/api/business/$id';
@@ -138,4 +145,12 @@ class Endpoints {
       '/api/admin/todo-insights/export.csv';
   static const String adminTodoExportPdf =
       '/api/admin/todo-insights/export.pdf';
+
+  // Admin push notifications: GET history, POST send to an audience,
+  // POST test to the signed-in admin's own device.
+  static const String adminNotifications = '/api/admin/notifications';
+  static const String adminNotificationTest =
+      '/api/admin/notifications/test';
+  static const String adminNotificationDevices =
+      '/api/admin/notifications/devices';
 }

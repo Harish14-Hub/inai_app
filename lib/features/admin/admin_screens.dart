@@ -3,13 +3,15 @@ import 'package:intl/intl.dart';
 
 import '../../core/api_client.dart';
 import '../../core/endpoints.dart';
+import '../../core/push_service.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/premium_widgets.dart';
 import '../../core/file_export.dart';
 import '../templates/pass_preview.dart';
 
 /// Super Admin screens: Users, Plans (CRUD), Templates, Payments,
-/// To-Do Insights + export. Dashboard lives in admin_home.dart.
+/// To-Do Insights + export, Notifications. Dashboard lives in
+/// admin_home.dart.
 /// Paths not yet in core/endpoints.dart (parent to consolidate):
 /// admin user status, admin template by id, admin subscriptions.
 
@@ -754,7 +756,7 @@ class _AdminPlansScreenState extends State<AdminPlansScreen> {
                             else
                               Switch(
                                 value: plan['isActive'] == true,
-                                activeThumbColor: AppColors.black,
+                                activeColor: AppColors.black,
                                 activeTrackColor: AppColors.yellow,
                                 onChanged: (v) => _toggleActive(plan, v),
                               ),
@@ -1096,7 +1098,7 @@ class _AdminPlanEditorScreenState extends State<AdminPlanEditorScreen> {
                       title: Text(label,
                           style: const TextStyle(fontWeight: FontWeight.w700)),
                       value: _features[field] == true,
-                      activeThumbColor: AppColors.black,
+                      activeColor: AppColors.black,
                       activeTrackColor: AppColors.yellow,
                       onChanged: (v) => setState(() => _features[field] = v),
                     ),
@@ -1105,7 +1107,7 @@ class _AdminPlanEditorScreenState extends State<AdminPlanEditorScreen> {
                     title: const Text('Popular plan',
                         style: TextStyle(fontWeight: FontWeight.w700)),
                     value: _isPopular,
-                    activeThumbColor: AppColors.black,
+                    activeColor: AppColors.black,
                     activeTrackColor: AppColors.yellow,
                     onChanged: (v) => setState(() => _isPopular = v),
                   ),
@@ -1114,7 +1116,7 @@ class _AdminPlanEditorScreenState extends State<AdminPlanEditorScreen> {
                     title: const Text('Active on pricing',
                         style: TextStyle(fontWeight: FontWeight.w700)),
                     value: _isActive,
-                    activeThumbColor: AppColors.black,
+                    activeColor: AppColors.black,
                     activeTrackColor: AppColors.yellow,
                     onChanged: (v) => setState(() => _isActive = v),
                   ),
@@ -1384,7 +1386,7 @@ class _AdminTemplatesScreenState extends State<AdminTemplatesScreen> {
                             ),
                             Switch(
                               value: template['isActive'] == true,
-                              activeThumbColor: AppColors.black,
+                              activeColor: AppColors.black,
                               activeTrackColor: AppColors.yellow,
                               onChanged: (v) => _toggleActive(template, v),
                             ),
@@ -2248,6 +2250,708 @@ class _AdminTodoInsightsScreenState extends State<AdminTodoInsightsScreen> {
                       ),
                     ),
                   ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ─────────────────────────── Notifications ───────────────────────────
+
+/// Send a push notification to an audience (all devices, owners,
+/// team members, or one business), test-send to this device, and
+/// review send history with sent / failed counts.
+class AdminNotificationsScreen extends StatefulWidget {
+  const AdminNotificationsScreen({super.key});
+
+  @override
+  State<AdminNotificationsScreen> createState() =>
+      _AdminNotificationsScreenState();
+}
+
+class _AdminNotificationsScreenState extends State<AdminNotificationsScreen> {
+  final TextEditingController _title = TextEditingController();
+  final TextEditingController _body = TextEditingController();
+  final TextEditingController _businessId = TextEditingController();
+
+  String _audience = 'all'; // all | owners | team | business
+  bool _loading = true;
+  bool _sending = false;
+  bool _testing = false;
+  String? _error;
+  List<Map<String, dynamic>> _history = const [];
+  // Server-side pagination: only 10 rows are loaded at a time.
+  static const int _pageSize = 10;
+  int _historyPage = 1;
+  int _historyTotal = 0;
+  int _historyTotalPages = 1;
+  bool _historyPaging = false;
+  List<Map<String, dynamic>> _devices = const [];
+  int _devicesPage = 1;
+  int _devicesTotal = 0;
+  int _devicesTotalPages = 1;
+  bool _devicesLoading = true;
+  bool _devicesPaging = false;
+  String? _devicesError;
+
+  static const List<(String, String)> _audiences = <(String, String)>[
+    ('all', 'All devices'),
+    ('owners', 'Owners'),
+    ('team', 'Team members'),
+    ('business', 'One business'),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _title.dispose();
+    _body.dispose();
+    _businessId.dispose();
+    super.dispose();
+  }
+
+  String get _audienceLabel {
+    for (final (value, label) in _audiences) {
+      if (value == _audience) return label;
+    }
+    return _audience;
+  }
+
+  /// History may come back as a bare list or wrapped in a map under
+  /// one of these keys; accept both.
+  List<Map<String, dynamic>> _parseHistory(dynamic data) {
+    if (data is List) return asMapList(data);
+    final map = asMap(data);
+    for (final key in const [
+      'items',
+      'campaigns',
+      'notifications',
+      'history',
+      'data',
+    ]) {
+      if (map[key] is List) return asMapList(map[key]);
+    }
+    return const [];
+  }
+
+  int _totalOf(dynamic data, int fallback) =>
+      _count(asMap(data), const ['total']) ?? fallback;
+
+  int _totalPagesOf(dynamic data, int total) {
+    final pages = _count(asMap(data), const ['totalPages']);
+    if (pages != null && pages > 0) return pages;
+    return total <= 0 ? 1 : ((total + _pageSize - 1) ~/ _pageSize);
+  }
+
+  Future<void> _load() async {
+    await Future.wait([_loadHistory(), _loadDevices()]);
+  }
+
+  Future<void> _loadHistory({int? page}) async {
+    final target = page ?? _historyPage;
+    try {
+      final data = await ApiClient.instance.get(
+        Endpoints.adminNotifications,
+        query: <String, dynamic>{'page': target, 'limit': _pageSize},
+      );
+      if (!mounted) return;
+      final items = _parseHistory(data);
+      final total = _totalOf(data, items.length);
+      setState(() {
+        _history = items;
+        _historyPage = target;
+        _historyTotal = total;
+        _historyTotalPages = _totalPagesOf(data, total);
+        _loading = false;
+        _error = null;
+      });
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = 'Something went wrong. Please try again.';
+        });
+      }
+    }
+  }
+
+  List<Map<String, dynamic>> _parseDevices(dynamic data) {
+    if (data is List) return asMapList(data);
+    final map = asMap(data);
+    for (final key in const ['devices', 'items', 'results', 'data']) {
+      if (map[key] is List) return asMapList(map[key]);
+    }
+    return const [];
+  }
+
+  Future<void> _loadDevices({int? page}) async {
+    final target = page ?? _devicesPage;
+    try {
+      final data = await ApiClient.instance.get(
+        Endpoints.adminNotificationDevices,
+        query: <String, dynamic>{'page': target, 'limit': _pageSize},
+      );
+      if (!mounted) return;
+      final items = _parseDevices(data);
+      final total = _totalOf(data, items.length);
+      setState(() {
+        _devices = items;
+        _devicesPage = target;
+        _devicesTotal = total;
+        _devicesTotalPages = _totalPagesOf(data, total);
+        _devicesLoading = false;
+        _devicesError = null;
+      });
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() {
+          _devicesLoading = false;
+          _devicesError = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _devicesLoading = false;
+          _devicesError = 'Something went wrong. Please try again.';
+        });
+      }
+    }
+  }
+
+  Future<void> _historyToPage(int page) async {
+    if (_historyPaging || page < 1 || page > _historyTotalPages) return;
+    setState(() => _historyPaging = true);
+    await _loadHistory(page: page);
+    if (mounted) setState(() => _historyPaging = false);
+  }
+
+  Future<void> _devicesToPage(int page) async {
+    if (_devicesPaging || page < 1 || page > _devicesTotalPages) return;
+    setState(() => _devicesPaging = true);
+    await _loadDevices(page: page);
+    if (mounted) setState(() => _devicesPaging = false);
+  }
+
+  Widget _paginationBar({
+    required int page,
+    required int totalPages,
+    required int total,
+    required String label,
+    required bool busy,
+    required ValueChanged<int> onPage,
+  }) {
+    if (total == 0) return const SizedBox.shrink();
+    final from = (page - 1) * _pageSize + 1;
+    final to = page * _pageSize > total ? total : page * _pageSize;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Showing $from-$to of $total $label',
+            style: const TextStyle(color: AppColors.grey, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              OutlinedButton(
+                onPressed: busy || page <= 1 ? null : () => onPage(page - 1),
+                child: const Text('Previous'),
+              ),
+              Expanded(
+                child: Text(
+                  'Page $page of $totalPages',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+              OutlinedButton(
+                onPressed:
+                    busy || page >= totalPages ? null : () => onPage(page + 1),
+                child: const Text('Next'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _deviceCard(Map<String, dynamic> item) {
+    final user = asMap(item['user']);
+    final business = asMap(item['business']);
+    final name = (item['deviceName'] ?? item['model'])?.toString() ?? 'Device';
+    final linked = (user['name'] ?? user['email'])?.toString();
+    final lastSeen = DateTime.tryParse(item['lastSeenAt']?.toString() ?? '');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: PremiumCard(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.smartphone_rounded, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    name,
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                Text(
+                  item['isActive'] == false ? 'Inactive' : 'Active',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: item['isActive'] == false
+                        ? AppColors.grey
+                        : AppColors.green,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              <String>[
+                item['platform']?.toString() ?? '',
+                if (item['osVersion'] != null) 'OS ${item['osVersion']}',
+                if (item['appVersion'] != null) 'App ${item['appVersion']}',
+                linked ?? 'Not signed in',
+                if (business['name'] != null) business['name'].toString(),
+                if (lastSeen != null)
+                  'Last seen ${DateFormat('d MMM yyyy, h:mm a').format(lastSeen.toLocal())}',
+              ].where((s) => s.isNotEmpty).join(' · '),
+              style: const TextStyle(color: AppColors.grey, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  bool _validate({required bool requireText, bool checkBusiness = true}) {
+    if (requireText &&
+        (_title.text.trim().isEmpty || _body.text.trim().isEmpty)) {
+      showSnack(context, 'Enter a title and a message.');
+      return false;
+    }
+    if (checkBusiness && _audience == 'business') {
+      final id = int.tryParse(_businessId.text.trim());
+      if (id == null || id <= 0) {
+        showSnack(context, 'Enter a valid business ID.');
+        return false;
+      }
+    }
+    return true;
+  }
+
+  String _resultMessage(String fallback, dynamic data) {
+    final map = asMap(data);
+    final sent = _count(map, const ['sentCount', 'successCount', 'sent']);
+    final failed =
+        _count(map, const ['failedCount', 'failureCount', 'failed']);
+    if (sent == null && failed == null) return fallback;
+    return '$fallback Sent ${sent ?? 0}, failed ${failed ?? 0}.';
+  }
+
+  Future<void> _send() async {
+    if (!_validate(requireText: true)) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Send notification?'),
+        content: Text(
+          '"${_title.text.trim()}" will be sent to '
+          '${_audienceLabel.toLowerCase()}.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text(
+              'Send',
+              style: TextStyle(
+                color: AppColors.black,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _sending = true);
+    try {
+      final data = await ApiClient.instance.post(
+        Endpoints.adminNotifications,
+        <String, dynamic>{
+          'title': _title.text.trim(),
+          'body': _body.text.trim(),
+          'audience': _audience,
+          if (_audience == 'business')
+            'businessId': int.parse(_businessId.text.trim()),
+        },
+      );
+      if (!mounted) return;
+      showSnack(context, _resultMessage('Notification sent.', data));
+      _title.clear();
+      _body.clear();
+      _historyPage = 1;
+      await _load();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showSnack(context, 'Could not send the notification.');
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  /// Test-send to this device only. The device is registered (and
+  /// linked to the signed-in admin) first, so the backend can find
+  /// it even if this is the first open after signing in.
+  Future<void> _testSend() async {
+    if (!_validate(requireText: false, checkBusiness: false)) return;
+    setState(() => _testing = true);
+    try {
+      await PushService.instance.registerDevice(force: true);
+      final deviceId = await PushService.instance.currentDeviceId();
+      final title =
+          _title.text.trim().isEmpty ? 'inaai test' : _title.text.trim();
+      final body = _body.text.trim().isEmpty
+          ? 'This is a test notification.'
+          : _body.text.trim();
+      final data = await ApiClient.instance.post(
+        Endpoints.adminNotificationTest,
+        <String, dynamic>{
+          'title': title,
+          'body': body,
+          if (deviceId != null) 'deviceId': deviceId,
+        },
+      );
+      if (!mounted) return;
+      showSnack(
+        context,
+        _resultMessage('Test sent to this device.', data),
+      );
+      _historyPage = 1;
+      await _load();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showSnack(context, 'Could not send the test notification.');
+      }
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
+  }
+
+  int? _count(Map<String, dynamic> map, List<String> keys) {
+    for (final key in keys) {
+      final value = map[key];
+      if (value is num) return value.toInt();
+      final parsed = int.tryParse(value?.toString() ?? '');
+      if (parsed != null) return parsed;
+    }
+    return null;
+  }
+
+  String _historyAudience(Map<String, dynamic> item) {
+    final audience = item['audience']?.toString() ?? '';
+    for (final (value, label) in _audiences) {
+      if (value == audience) {
+        return audience == 'business' && item['businessId'] != null
+            ? '$label #${item['businessId']}'
+            : label;
+      }
+    }
+    return audience.isEmpty ? 'All devices' : audience;
+  }
+
+  String _historyDate(Map<String, dynamic> item) {
+    final date = DateTime.tryParse(
+      (item['sentAt'] ?? item['createdAt'])?.toString() ?? '',
+    );
+    return date == null
+        ? ''
+        : DateFormat('d MMM yyyy, h:mm a').format(date.toLocal());
+  }
+
+  /// Status pill: coloured border and text only, no dot.
+  Widget _statusPill(Map<String, dynamic> item) {
+    final sent =
+        _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
+    final failed =
+        _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
+    var status = item['status']?.toString().toUpperCase() ?? '';
+    if (status.isEmpty) {
+      status = failed > 0 && sent == 0
+          ? 'FAILED'
+          : failed > 0
+              ? 'PARTIAL'
+              : 'SENT';
+    }
+    final (label, color) = switch (status) {
+      'SENT' || 'SUCCESS' || 'COMPLETED' => ('Sent', AppColors.green),
+      'FAILED' || 'FAILURE' => ('Failed', AppColors.red),
+      'PARTIAL' => ('Partial', AppColors.amber),
+      'PENDING' || 'QUEUED' || 'SENDING' => ('Sending', AppColors.amber),
+      _ => (status, AppColors.grey),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color, width: 1.4),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  Widget _historyCard(Map<String, dynamic> item) {
+    final sent =
+        _count(item, const ['sentCount', 'successCount', 'sent']) ?? 0;
+    final failed =
+        _count(item, const ['failedCount', 'failureCount', 'failed']) ?? 0;
+    final total = _count(
+      item,
+      const ['totalCount', 'recipientCount', 'recipients', 'total'],
+    );
+    final body = (item['body'] ?? item['message'])?.toString() ?? '';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: PremiumCard(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    item['title']?.toString() ?? 'Notification',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                _statusPill(item),
+              ],
+            ),
+            if (body.isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Text(
+                body,
+                style: const TextStyle(color: AppColors.grey, fontSize: 13),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Text(
+              <String>[
+                _historyAudience(item),
+                'Sent $sent',
+                'Failed $failed',
+                if (total != null) 'Total $total',
+                _historyDate(item),
+              ].where((s) => s.isNotEmpty).join(' · '),
+              style: const TextStyle(color: AppColors.grey, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final busy = _sending || _testing;
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        elevation: 0,
+        foregroundColor: AppColors.black,
+        title: const Text(
+          'Notifications',
+          style: TextStyle(fontWeight: FontWeight.w800),
+        ),
+      ),
+      body: SafeArea(
+        child: RefreshIndicator(
+          color: AppColors.black,
+          onRefresh: _load,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(24, 10, 24, 40),
+            children: [
+              PremiumCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'New notification',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: _title,
+                      textCapitalization: TextCapitalization.sentences,
+                      decoration: const InputDecoration(
+                        labelText: 'Title',
+                        hintText: 'Notification title',
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _body,
+                      maxLines: 4,
+                      textCapitalization: TextCapitalization.sentences,
+                      decoration: const InputDecoration(
+                        labelText: 'Message',
+                        hintText: 'Notification message',
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    InaaiDropdown<String>(
+                      label: 'Audience',
+                      value: _audience,
+                      options: _audiences,
+                      icon: Icons.people_rounded,
+                      onChanged: (value) =>
+                          setState(() => _audience = value),
+                    ),
+                    if (_audience == 'business') ...[
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _businessId,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Business ID',
+                          hintText: 'Enter the business ID',
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
+                    PremiumButton(
+                      label: 'Send notification',
+                      loading: _sending,
+                      onPressed: busy ? null : _send,
+                    ),
+                    const SizedBox(height: 12),
+                    PremiumButton(
+                      label: 'Test on my device',
+                      yellow: true,
+                      loading: _testing,
+                      onPressed: busy ? null : _testSend,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 26),
+              const SectionHeader(title: 'History'),
+              const SizedBox(height: 12),
+              if (_loading)
+                const Column(
+                  children: [
+                    ShimmerBox(height: 96),
+                    SizedBox(height: 12),
+                    ShimmerBox(height: 96),
+                  ],
+                )
+              else if (_error != null)
+                EmptyState(
+                  icon: Icons.cloud_off_rounded,
+                  title: 'Could not load history',
+                  message: _error!,
+                  actionLabel: 'Try again',
+                  onAction: _load,
+                )
+              else if (_history.isEmpty)
+                const EmptyState(
+                  icon: Icons.notifications_none_rounded,
+                  title: 'No notifications yet',
+                  message: 'Sent notifications will appear here.',
+                )
+              else ...[
+                for (final item in _history) _historyCard(item),
+                _paginationBar(
+                  page: _historyPage,
+                  totalPages: _historyTotalPages,
+                  total: _historyTotal,
+                  label: 'notifications',
+                  busy: _historyPaging,
+                  onPage: _historyToPage,
+                ),
+              ],
+              const SizedBox(height: 26),
+              const SectionHeader(title: 'Registered devices'),
+              const SizedBox(height: 12),
+              if (_devicesLoading)
+                const Column(
+                  children: [
+                    ShimmerBox(height: 96),
+                    SizedBox(height: 12),
+                    ShimmerBox(height: 96),
+                  ],
+                )
+              else if (_devicesError != null)
+                EmptyState(
+                  icon: Icons.cloud_off_rounded,
+                  title: 'Could not load devices',
+                  message: _devicesError!,
+                  actionLabel: 'Try again',
+                  onAction: _loadDevices,
+                )
+              else if (_devices.isEmpty)
+                const EmptyState(
+                  icon: Icons.smartphone_rounded,
+                  title: 'No devices yet',
+                  message: 'A device appears here as soon as the app is opened.',
+                )
+              else ...[
+                for (final item in _devices) _deviceCard(item),
+                _paginationBar(
+                  page: _devicesPage,
+                  totalPages: _devicesTotalPages,
+                  total: _devicesTotal,
+                  label: 'devices',
+                  busy: _devicesPaging,
+                  onPage: _devicesToPage,
                 ),
               ],
             ],

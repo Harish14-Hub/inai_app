@@ -26,14 +26,20 @@ class ApiClient {
   late final Dio _dio = Dio(
     BaseOptions(
       baseUrl: baseUrl,
-      connectTimeout: const Duration(seconds: 20),
-      receiveTimeout: const Duration(seconds: 30),
+      connectTimeout: const Duration(seconds: 30),
+      receiveTimeout: const Duration(seconds: 90),
       headers: {'Content-Type': 'application/json'},
     ),
   )..interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
-          if (_accessToken != null) {
+          // Optional-auth calls attach the token when one is saved so
+          // the backend can link the request to the user, but they
+          // must also work logged out. `skipAuth` forces an anonymous
+          // retry (see postOptionalAuth).
+          if (options.extra['skipAuth'] == true) {
+            options.headers.remove('Authorization');
+          } else if (_accessToken != null) {
             options.headers['Authorization'] = 'Bearer $_accessToken';
           }
           handler.next(options);
@@ -89,11 +95,45 @@ class ApiClient {
     }
   }
 
-  Future<dynamic> post(String path, [Map<String, dynamic>? body]) async {
+  Future<dynamic> post(String path, [Map<String, dynamic>? body]) =>
+      _post(path, body, optionalAuth: false);
+
+  /// Public call that still links to the signed-in user when a token
+  /// is saved (device registration). Logged out it sends no auth
+  /// header; if a stale saved token is rejected with 401 it retries
+  /// once anonymously, so registration never fails just because the
+  /// saved session expired.
+  Future<dynamic> postOptionalAuth(String path,
+          [Map<String, dynamic>? body]) =>
+      _post(path, body, optionalAuth: true);
+
+  Future<dynamic> _post(
+    String path,
+    Map<String, dynamic>? body, {
+    required bool optionalAuth,
+  }) async {
     try {
-      return _unwrap(await _dio.post(path, data: body));
+      return _unwrap(await _dio.post(
+        path,
+        data: body,
+        options: Options(extra: {'optionalAuth': optionalAuth}),
+      ));
     } on DioException catch (e) {
-      throw _error(e);
+      final staleTokenRejected = optionalAuth &&
+          e.response?.statusCode == 401 &&
+          _accessToken != null;
+      if (!staleTokenRejected) throw _error(e);
+      try {
+        return _unwrap(await _dio.post(
+          path,
+          data: body,
+          options: Options(
+            extra: {'optionalAuth': true, 'skipAuth': true},
+          ),
+        ));
+      } on DioException catch (retryError) {
+        throw _error(retryError);
+      }
     }
   }
 

@@ -1,4 +1,4 @@
-name: Inaai_app
+name: inai_app
 description: inaai visitor management app.
 publish_to: "none"
 version: 1.0.0+1
@@ -25,6 +25,14 @@ dependencies:
   flutter_local_notifications: ^18.0.1
   google_sign_in: ^6.2.2
   image_picker: ^1.1.2
+  device_info_plus: ^10.1.2
+  shared_preferences: ^2.3.3
+  # device_info_plus does not expose the Android ID (its Android `id`
+  # is the firmware build label, shared by identical devices), so the
+  # stable Android device id comes from this plugin. Use ^1.0.0 on
+  # Flutter 3.47+ / AGP 9 instead of the 0.5.x line.
+  android_id: ^0.5.2+1
+  package_info_plus: ^8.0.0
 
 dev_dependencies:
   flutter_test:

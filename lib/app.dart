@@ -12,8 +12,34 @@ import 'widgets/premium_widgets.dart';
 final GlobalKey<NavigatorState> inaaiNavigatorKey =
     GlobalKey<NavigatorState>();
 
-class InaaiApp extends StatelessWidget {
+class InaaiApp extends StatefulWidget {
   const InaaiApp({super.key});
+
+  @override
+  State<InaaiApp> createState() => _InaaiAppState();
+}
+
+class _InaaiAppState extends State<InaaiApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Refresh the device lastSeen (and link, when signed in) every
+    // time the app comes back to the foreground.
+    if (state == AppLifecycleState.resumed) {
+      PushService.instance.registerDevice();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -56,10 +82,11 @@ class _SplashGateState extends State<_SplashGate> {
 
   Future<void> _restore() async {
     final user = await Session.restore();
-    if (user != null) {
-      // Re-register the push token for the restored session (fire & forget).
-      PushService.instance.registerAfterLogin();
-    }
+    // Register this device on every app open, logged out too (fire
+    // and forget). Session.restore has loaded any saved token by
+    // now, so a restored session links the device to that user and
+    // a logged-out open registers it anonymously.
+    PushService.instance.registerDevice(force: true);
     await Future<void>.delayed(const Duration(milliseconds: 700));
     if (!mounted) return;
     Navigator.of(context).pushReplacement(

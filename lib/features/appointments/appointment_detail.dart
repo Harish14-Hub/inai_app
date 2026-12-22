@@ -93,7 +93,9 @@ class _AppointmentDetailScreenState extends State<AppointmentDetailScreen> {
         if (!mounted) return;
         showSnack(
           context,
-          result?['sent'] == true
+          result?['queued'] == true
+              ? 'Pass email is being sent to ${_appt.visitorEmail ?? 'visitor'}.'
+              : result?['sent'] == true
               ? 'Pass emailed to ${_appt.visitorEmail ?? 'visitor'}.'
               : result?['reason']?.toString() ?? 'Email could not be sent.',
         );

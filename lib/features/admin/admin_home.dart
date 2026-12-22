@@ -14,8 +14,8 @@ import '../templates/pass_preview.dart';
 import 'admin_screens.dart';
 
 /// Super Admin shell: Dashboard / Users / Plans / Templates / More.
-/// More holds Payments, To-Do insights and sign out. Super Admin sees
-/// only admin menu items — never owner menus.
+/// More holds Notifications, Payments, To-Do insights and sign out.
+/// Super Admin sees only admin menu items — never owner menus.
 class AdminHomeScreen extends StatefulWidget {
   const AdminHomeScreen({super.key});
 
@@ -71,7 +71,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
             borderRadius: BorderRadius.circular(34),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.22),
+                color: Colors.black.withOpacity(0.22),
                 blurRadius: 28,
                 offset: const Offset(0, 12),
               ),
@@ -550,6 +550,12 @@ class _AdminMore extends StatelessWidget {
   Widget build(BuildContext context) {
     final user = Session.user;
     final items = <(IconData, String, String, Widget)>[
+      (
+        Icons.notifications_rounded,
+        'Notifications',
+        'Send push notifications and view history',
+        const AdminNotificationsScreen(),
+      ),
       (
         Icons.payments_rounded,
         'Payments',
