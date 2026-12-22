@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "284502042821",
+    "project_id": "inaai-mob",
+    "storage_bucket": "inaai-mob.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:284502042821:android:1af3eb5cec16a8de65a8ac",
+        "android_client_info": {
+          "package_name": "com.inaai.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDdkjKiN9TXJgSrK0-d1lGazfgm2kQesvk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

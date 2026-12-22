@@ -1,0 +1,8 @@
+# inaai analyzer options.
+# flutter_lints include removed: package was not in pubspec, which caused
+# include_file_not_found. Add flutter_lints to dev_dependencies and restore
+# the include line if stricter lints are wanted later.
+analyzer:
+  exclude:
+    - "**/*.g.dart"
+    - "**/*.freezed.dart"

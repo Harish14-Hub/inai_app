@@ -1,0 +1,23 @@
+File: android/app/src/main/AndroidManifest.xml
+
+1) <manifest ...> tag kulla, <application> ku mela add pannu:
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+
+2) <application ...> tag-la indha attribute add pannu (local http backend testing-ku):
+    android:usesCleartextTraffic="true"
+
+Example:
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application
+        android:label="Inaai_app"
+        android:name="${applicationName}"
+        android:usesCleartextTraffic="true"
+        android:icon="@mipmap/ic_launcher">
+
+3) FCM notifications:
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    android:label="inaai"
+    google-services.json -> android/app/google-services.json
