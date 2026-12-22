@@ -30,7 +30,10 @@ Future<void> firebaseBackgroundHandler(RemoteMessage message) async {
 /// name/model/os/app version, and refreshes lastSeen on the backend.
 /// When an auth header is present the backend links the device to the
 /// signed-in user, so the same call after login / session restore is
-/// what links it; logout unlinks via POST [Endpoints.deviceUnlink].
+/// what links it. One row per user on the backend: logout does NOT
+/// unlink or delete the row (the POST [Endpoints.deviceUnlink] call
+/// only refreshes lastSeen); the row moves only when a different
+/// user logs in on this phone.
 ///
 /// Safe no-op for push when Firebase config is missing: main()
 /// catches init failure and calls [markUnavailable]. Device
@@ -335,9 +338,11 @@ class PushService {
   /// carries the auth header, which links this device to the user.
   Future<void> registerAfterLogin() => registerDevice(force: true);
 
-  /// Call before clearing the session on logout: unlink this device
-  /// from the user. The device row and its token stay registered for
-  /// broadcast audiences; the next open / resume refreshes lastSeen.
+  /// Call before clearing the session on logout. One-row-per-user
+  /// rule: the backend keeps this device row linked to the user, so
+  /// admin push still reaches this phone after logout. This call
+  /// only refreshes lastSeen; the row moves to another account only
+  /// when that account logs in on this phone.
   Future<void> unlinkDevice() async {
     try {
       final deviceId = await currentDeviceId();
@@ -361,7 +366,7 @@ class PushService {
       } catch (_) {}
     }
     // The next registration (open / resume / login) must not be
-    // throttled away after an unlink.
+    // throttled away after a logout.
     _lastRegisteredAt = null;
   }
 
